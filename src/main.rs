@@ -17,13 +17,25 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use log::{debug, error, info};
-use std::process::{Command, exit};
+use nix::{
+    sys::wait::{WaitStatus, waitpid},
+    unistd,
+};
+use std::{
+    ffi::CString,
+    process::{Command, exit},
+};
 
 mod cli;
 mod rules;
 mod sandbox;
+mod seccomp;
+mod sys_util;
 use cli::Cli;
-use rules::{Rule, RuleSet, SystemResolver};
+
+use crate::rules::{Rule, RuleSet, SystemResolver};
+use crate::seccomp::{monitor_seccomp_notifications, setup_seccomp_filter};
+use crate::sys_util::create_unix_socketpair;
 
 fn main() -> Result<()> {
     let args = Cli::parse();
@@ -46,23 +58,88 @@ fn main() -> Result<()> {
     }
     info!("Ruleset: {:?}", ruleset);
 
-    if let Err(e) = sandbox::apply(&ruleset) {
-        error!("Failed to apply sandbox rules: {}", e);
-        std::process::exit(1);
-    }
+    let (uxsock_parent, uxsock_child) =
+        create_unix_socketpair().with_context(|| "Failed to create Unix socket pair")?;
 
     let mut command = Command::new(&args.command);
     command.args(&args.args);
 
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("Failed to spawn child process '{}'", args.command))?;
-    let status = child.wait()?;
+    // SAFETY: We do not have any threads at this point
+    let child = match unsafe { unistd::fork().with_context(|| "Failed to fork child process")? } {
+        unistd::ForkResult::Child => {
+            drop(uxsock_parent);
+            let sandbox_result: Result<_> = {
+                sandbox::apply(&ruleset).with_context(|| "Failed to apply sandbox rules")?;
+                let notif_fd =
+                    setup_seccomp_filter().with_context(|| "Failed to set up seccomp filter")?;
+                uxsock_child
+                    .send_fd(notif_fd)
+                    .with_context(|| "Failed to send a notification fd")?;
 
-    if let Some(code) = status.code() {
-        exit(code);
-    } else {
-        error!("Command terminated by signal");
-        exit(1);
+                // Wait for the ready signal from the parent.
+                uxsock_child.pong()?;
+                Ok(())
+            };
+            match sandbox_result {
+                Ok(()) => {}
+                Err(e) => {
+                    error!("Failed to setup the sandbox: {:?}", e);
+                    std::process::exit(1);
+                }
+            };
+            let exec_result: Result<_> = {
+                let path = CString::new(args.command)?;
+                let mut argv = args
+                    .args
+                    .into_iter()
+                    .map(|arg| CString::new(arg).with_context(|| "Failed to create a CString"))
+                    .collect::<Result<Vec<_>>>()?;
+                argv.insert(0, path.clone());
+                unistd::execv(path.as_ref(), &argv)
+                    .with_context(|| "Failed to execute a command")?;
+                Ok(())
+            };
+            match exec_result {
+                Ok(()) => unreachable!(),
+                Err(e) => {
+                    error!("Failed to execute the command: {:?}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        unistd::ForkResult::Parent { child } => {
+            drop(uxsock_child);
+            child
+        }
+    };
+
+    let notif_fd = uxsock_parent
+        .recv_fd()
+        .with_context(|| "Failed to receive notification fd")?
+        .pop()
+        .with_context(|| "No notification fd was sent from the child")?;
+
+    // Monitor for notifications
+    let _ = std::thread::spawn(move || {
+        monitor_seccomp_notifications(notif_fd).expect("Monitor thread failed");
+    });
+
+    // Let the child do exec
+    uxsock_parent.ping()?;
+    let status = waitpid(child, None).with_context(|| "Failed to wait for child process")?;
+
+    match status {
+        WaitStatus::Exited(_, code) => {
+            debug!("Child exited with code {}", code);
+            exit(code);
+        }
+        WaitStatus::Signaled(_, signal, _) => {
+            debug!("Child signaled: {:?}", signal);
+            exit(1);
+        }
+        _ => {
+            error!("[BUG] status should not be {:?}", status);
+            exit(1);
+        }
     }
 }

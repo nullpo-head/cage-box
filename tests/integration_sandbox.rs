@@ -80,3 +80,32 @@ fn integration_deny_tempfile_blocks() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("Permission denied"), "expected permission denied message, got: {}", stderr);
 }
+
+// integration test to execute `chmod` command and confirm it's denied as well
+#[test]
+fn integration_deny_chmod_blocks() {
+    let bin = bin_path();
+
+    let dir = tempdir().expect("create tempdir");
+    let file_path = dir.path().join("secret.txt");
+    let mut f = File::create(&file_path).expect("create file");
+    write!(f, "hello-from-cage-box").expect("write file");
+
+    let out = Command::new(&bin)
+        .args(&[
+            "--allow-path",
+            "%system_bins@rx",
+            "--allow-path",
+            "%system_libs@r",
+            "--",
+            "/bin/chmod",
+            "0777",
+            file_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to run cage-box");
+
+    assert!(!out.status.success(), "expected non-zero exit for denied access");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Operation not permitted"), "expected permission denied message, got: {}", stderr);
+}
