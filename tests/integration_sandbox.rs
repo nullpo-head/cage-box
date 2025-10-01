@@ -1,0 +1,82 @@
+/**
+ * Copyright 2025 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ **/
+
+use std::process::Command;
+use tempfile::tempdir;
+use std::fs::File;
+use std::io::Write;
+
+fn bin_path() -> String {
+    env!("CARGO_BIN_EXE_cage-box").to_string()
+}
+
+#[test]
+fn integration_allow_tempfile_reads() {
+    let bin = bin_path();
+
+    let dir = tempdir().expect("create tempdir");
+    let file_path = dir.path().join("secret.txt");
+    let mut f = File::create(&file_path).expect("create file");
+	const EXPECTED_CONTENT: &str = "hello-from-cage-box";
+	write!(f, "{}", EXPECTED_CONTENT).expect("write file");
+
+	let out = Command::new(&bin)
+		.args(&[
+			"--allow-path",
+			"%system_bins@rx",
+			"--allow-path",
+			"%system_libs@r",
+			"--allow-path",
+			file_path.to_str().unwrap(),
+			"--",
+			"/bin/cat",
+			file_path.to_str().unwrap(),
+		])
+		.output()
+		.expect("failed to run cage-box");
+
+	let stderr = String::from_utf8_lossy(&out.stderr);
+	assert!(out.status.success(), "expected success, got stderr: {}", stderr);
+	let stdout = String::from_utf8_lossy(&out.stdout);
+	assert_eq!(stdout, EXPECTED_CONTENT, "expected file contents");
+}
+
+#[test]
+fn integration_deny_tempfile_blocks() {
+    let bin = bin_path();
+
+    let dir = tempdir().expect("create tempdir");
+    let file_path = dir.path().join("secret.txt");
+    let mut f = File::create(&file_path).expect("create file");
+    write!(f, "hello-from-cage-box").expect("write file");
+
+    let out = Command::new(&bin)
+        .args(&[
+            "--allow-path",
+            "%system_bins@rx",
+            "--allow-path",
+            "%system_libs@r",
+            "--",
+            "/bin/cat",
+            file_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to run cage-box");
+
+    assert!(!out.status.success(), "expected non-zero exit for denied access");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Permission denied"), "expected permission denied message, got: {}", stderr);
+}
