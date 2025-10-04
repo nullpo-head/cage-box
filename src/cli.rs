@@ -67,11 +67,11 @@ pub struct Cli {
     pub allow: Vec<AllowedPath>,
 
     #[arg(
-        required = true,
         name = "COMMAND",
         help = "The command to execute in the sandbox"
     )]
-    pub command: Vec<String>,
+    pub command: String,
+    pub args: Vec<String>,
 
     #[command(flatten)]
     pub verbosity: Verbosity<InfoLevel>,

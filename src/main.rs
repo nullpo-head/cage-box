@@ -14,10 +14,10 @@
  * limitations under the License.
  **/
 
-use anyhow::{anyhow, Result};
-use std::process::{Command, exit};
+use anyhow::{Context, Result};
 use clap::Parser;
 use log::{debug, error, info};
+use std::process::{Command, exit};
 
 mod cli;
 mod rules;
@@ -51,15 +51,12 @@ fn main() -> Result<()> {
         std::process::exit(1);
     }
 
-    if args.command.is_empty() {
-        return Err(anyhow!("No command provided."));
-    }
+    let mut command = Command::new(&args.command);
+    command.args(&args.args);
 
-    let mut command = Command::new(&args.command[0]);
-    command.args(&args.command[1..]);
-
-    let mut child = command.spawn()?;
-
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("Failed to spawn child process '{}'", args.command))?;
     let status = child.wait()?;
 
     if let Some(code) = status.code() {
