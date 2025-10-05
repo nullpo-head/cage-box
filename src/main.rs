@@ -28,7 +28,7 @@ use std::{
 
 mod cli;
 mod rules;
-mod sandbox;
+mod landlock;
 mod seccomp;
 mod sys_util;
 use cli::Cli;
@@ -69,7 +69,7 @@ fn main() -> Result<()> {
         unistd::ForkResult::Child => {
             drop(uxsock_parent);
             let sandbox_result: Result<_> = {
-                sandbox::apply(&ruleset).with_context(|| "Failed to apply sandbox rules")?;
+                landlock::apply(&ruleset).with_context(|| "Failed to apply sandbox rules")?;
                 let notif_fd =
                     setup_seccomp_filter().with_context(|| "Failed to set up seccomp filter")?;
                 uxsock_child
