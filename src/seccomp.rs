@@ -15,25 +15,27 @@
  **/
 
 use anyhow::{Context, Result};
-use libc;
-use libseccomp::{ScmpAction, ScmpFilterContext, ScmpNotifReq, ScmpNotifResp, ScmpSyscall};
+use libseccomp::{ScmpAction, ScmpFilterContext, ScmpNotifReq, ScmpSyscall};
 use log::{debug, warn};
 use nix::errno::Errno;
 use nix::sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags};
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 
-/// Syscalls that Landlock does not restrict. Not exhaustive yet.
-const TRAPPED_SYSCALLS: &[&str] = &["chmod", "fchmod", "fchmodat"];
-
-pub fn setup_seccomp_filter() -> Result<RawFd> {
+/// Sets up a seccomp filter that notifies on the specified syscalls.  Returns
+/// the notification file descriptor of the installed filter.  You can handle
+/// notifications by calling `monitor_seccomp_notifications` with the returned
+/// fd.
+pub fn setup_seccomp_filter(syscalls: impl Iterator<Item = i32>) -> Result<RawFd> {
     let mut filter =
         ScmpFilterContext::new(ScmpAction::Allow).context("Failed to create seccomp filter")?;
 
-    for &syscall_name in TRAPPED_SYSCALLS {
-        let syscall = ScmpSyscall::from_name(syscall_name)?;
-        filter
-            .add_rule(ScmpAction::Notify, syscall)
-            .with_context(|| format!("Failed to add rule for {}", syscall_name))?;
+    for nr in syscalls {
+        filter.add_rule(ScmpAction::Notify, nr).with_context(|| {
+            format!(
+                "Failed to add rule for nr: {nr}(name: {:?})",
+                ScmpSyscall::from_raw_syscall(nr).get_name()
+            )
+        })?;
     }
 
     filter.load().context("Failed to load seccomp filter")?;
@@ -42,9 +44,18 @@ pub fn setup_seccomp_filter() -> Result<RawFd> {
     Ok(filter.get_notify_fd()?)
 }
 
-/// Monitors for and handles seccomp notifications.
-/// In this initial implementation, it denies all trapped syscalls.
-pub fn monitor_seccomp_notifications(notif_fd: OwnedFd) -> Result<()> {
+/// Monitors seccomp notifications on the given `notif_fd`, invoking `handler` for each
+/// received notification.
+/// The function runs indefinitely until an error occurs.
+///
+/// # Arguments
+/// * `notif_fd` - The file descriptor to monitor for seccomp notifications.
+/// * `handler` - A closure that takes a `ScmpNotifReq` and handles it. This closure is expected to
+///               process the notification and return a result to the process by making a ScmpNotifResp.
+pub fn monitor_seccomp_notifications<F>(notif_fd: BorrowedFd, handler: F) -> Result<()>
+where
+    F: Fn(ScmpNotifReq),
+{
     let epoll =
         Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC).context("failed to create epoll instance")?;
 
@@ -73,19 +84,7 @@ pub fn monitor_seccomp_notifications(notif_fd: OwnedFd) -> Result<()> {
                     if revents.contains(EpollFlags::EPOLLIN) {
                         match ScmpNotifReq::receive(notif_fd.as_raw_fd()) {
                             Ok(req) => {
-                                let syscall = ScmpSyscall::from(req.data.syscall);
-                                debug!(
-                                    "Intercepted syscall: {} (pid: {})",
-                                    syscall.get_name().unwrap_or_else(|_| "unknown".to_string()),
-                                    req.pid
-                                );
-
-                                // For now, deny all trapped syscalls
-                                let resp = ScmpNotifResp::new(req.id, 0, (-libc::EPERM).into(), 0);
-                                if let Err(e) = resp.respond(notif_fd.as_raw_fd()) {
-                                    warn!("[monitor] Failed to send seccomp response: {}", e);
-                                }
-                                debug!("[monitor] Sent response");
+                                handler(req);
                             }
                             Err(e) => {
                                 warn!("[monitor] receive error after epoll_wait: {:?}", e);
@@ -110,11 +109,13 @@ pub fn monitor_seccomp_notifications(notif_fd: OwnedFd) -> Result<()> {
 mod tests {
     use super::*;
     use crate::sys_util::create_unix_socketpair;
+    use libseccomp::ScmpNotifResp;
     use log::{debug, error};
     use nix::libc;
     use nix::sys::signal;
     use nix::unistd::{ForkResult, fork};
     use std::ffi::CString;
+    use std::os::fd::AsFd;
     use std::os::unix::ffi::OsStrExt;
     use std::process::exit;
     use std::sync::mpsc;
@@ -141,7 +142,20 @@ mod tests {
                 // Monitor for notifications
                 let monitor_thread = std::thread::spawn(move || {
                     debug!("[monitor] Starting monitor thread");
-                    let res = monitor_seccomp_notifications(notif_fd);
+                    let res = monitor_seccomp_notifications(notif_fd.as_fd(), |req| {
+                        if req
+                            .data
+                            .syscall
+                            .get_name()
+                            .expect("Failed to get syscall name")
+                            != "chmod"
+                        {
+                            panic!("[monitor] Unexpected syscall: {}", req.data.syscall);
+                        }
+                        let resp = ScmpNotifResp::new(req.id, 0, (-libc::EPERM).into(), 0);
+                        resp.respond(notif_fd.as_raw_fd())
+                            .expect("Failed to respond to chmod");
+                    });
                     debug!("[monitor] Monitor thread finished: {:?}", res);
                     tx.send(res).unwrap();
                 });
@@ -174,7 +188,10 @@ mod tests {
                 drop(receiver);
                 debug!("[child] Child process started");
 
-                let notif_fd = setup_seccomp_filter().unwrap();
+                let chmod_nr = ScmpSyscall::from_name("chmod")
+                    .expect("Failed to get chmod syscall")
+                    .as_raw_syscall();
+                let notif_fd = setup_seccomp_filter([chmod_nr].iter().copied()).unwrap();
                 debug!("[child] Seccomp filter set up, notif_fd: {}", notif_fd);
 
                 sender.send_fd(notif_fd).unwrap();

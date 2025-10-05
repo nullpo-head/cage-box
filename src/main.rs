@@ -27,14 +27,15 @@ use std::{
 };
 
 mod cli;
-mod rules;
 mod landlock;
+mod monitor;
+mod rules;
 mod seccomp;
 mod sys_util;
-use cli::Cli;
 
+use crate::cli::Cli;
+use crate::monitor::{setup_seccomp_filter, start_monitoring};
 use crate::rules::{Rule, RuleSet, SystemResolver};
-use crate::seccomp::{monitor_seccomp_notifications, setup_seccomp_filter};
 use crate::sys_util::create_unix_socketpair;
 
 fn main() -> Result<()> {
@@ -119,10 +120,7 @@ fn main() -> Result<()> {
         .pop()
         .with_context(|| "No notification fd was sent from the child")?;
 
-    // Monitor for notifications
-    let _ = std::thread::spawn(move || {
-        monitor_seccomp_notifications(notif_fd).expect("Monitor thread failed");
-    });
+    start_monitoring(notif_fd);
 
     // Let the child do exec
     uxsock_parent.ping()?;
