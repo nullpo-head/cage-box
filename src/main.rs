@@ -52,10 +52,8 @@ fn main() -> Result<()> {
     let resolver = SystemResolver;
     let mut ruleset = RuleSet::default();
     for allowed_path in args.allow {
-        let expanded_paths = rules::expand_path(&allowed_path.path, &resolver)?;
-        for path in expanded_paths {
-            ruleset.rules.push(Rule::Allow(allowed_path.perms, path));
-        }
+        let rules_vec = Rule::allow_from_path(allowed_path.perms, &allowed_path.path, &resolver)?;
+        ruleset.rules.extend(rules_vec);
     }
     info!("Ruleset: {:?}", ruleset);
 

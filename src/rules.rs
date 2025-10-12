@@ -143,13 +143,38 @@ pub fn expand_path(path: &str, resolver: &dyn PathResolver) -> Result<Vec<PathBu
             p.push(comp.as_os_str());
         }
     }
-
     Ok(base_paths)
+}
+
+impl Rule {
+    /// Create Allow rules from a path specification and permissions.
+    ///
+    /// The `path_spec` may include `~`, `%home`, `%system_bins`, `%system_libs`,
+    /// and relative or absolute paths. This expands the spec via `expand_path`
+    /// and then canonicalizes each expanded path (absolute, symlink-free).
+    pub fn allow_from_path(
+        perms: Permissions,
+        path_spec: &str,
+        resolver: &dyn PathResolver,
+    ) -> Result<Vec<Rule>> {
+        let paths = expand_path(path_spec, resolver)?;
+        let cwd = env::current_dir()?;
+        let mut rules = Vec::with_capacity(paths.len());
+        for p in paths {
+            let abs = if p.is_absolute() { p } else { cwd.join(p) };
+            let canon = std::fs::canonicalize(&abs)?;
+            rules.push(Rule::Allow(perms, canon));
+        }
+        Ok(rules)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
+    use std::fs;
+    use std::os::unix::fs::symlink;
 
     struct MockResolver {
         home: Option<PathBuf>,
@@ -239,6 +264,90 @@ mod tests {
         assert_eq!(
             expand_path("//foo/bar", &resolver).unwrap(),
             vec![PathBuf::from("/foo/bar")]
+        );
+    }
+
+    // New tests for Rule::allow_from_path canonicalization
+    #[test]
+    fn test_rule_allow_from_path_canonicalizes_relative_and_symlink() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+
+        // Prepare relative tree under CWD
+        let rel_dir = root.join("rel/dir");
+        fs::create_dir_all(&rel_dir).unwrap();
+        let rel_target = root.join("rel/target");
+        fs::create_dir_all(&rel_target).unwrap();
+        let rel_link = root.join("rel/link");
+        symlink(&rel_target, &rel_link).unwrap();
+
+        let resolver = MockResolver {
+            home: Some(root.join("home/test")),
+            bins: vec![],
+            libs: vec![],
+        };
+
+        // Ensure current dir is the temp root for relative path resolution
+        let saved_cwd = env::current_dir().unwrap();
+        env::set_current_dir(root).unwrap();
+
+        // Relative path canonicalization via allow_from_path
+        let rules = Rule::allow_from_path(Permissions::READ, "rel/dir", &resolver).unwrap();
+        assert_eq!(
+            rules,
+            vec![Rule::Allow(Permissions::READ, std::fs::canonicalize(&rel_dir).unwrap())]
+        );
+
+        // Relative symlink canonicalization
+        let rules = Rule::allow_from_path(Permissions::READ, "rel/link", &resolver).unwrap();
+        assert_eq!(
+            rules,
+            vec![Rule::Allow(Permissions::READ, std::fs::canonicalize(&rel_link).unwrap())]
+        );
+
+        // restore cwd
+        env::set_current_dir(saved_cwd).unwrap();
+    }
+
+    #[test]
+    fn test_rule_allow_from_path_handles_variables_and_multiple_paths() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+
+        // Mock home
+        let home = root.join("home/test");
+        fs::create_dir_all(home.join("foo/bar")).unwrap();
+
+        // Mock bins
+        let bin1 = root.join("bin");
+        let bin2 = root.join("usr/bin");
+        fs::create_dir_all(bin1.join("foo")).unwrap();
+        fs::create_dir_all(bin2.join("foo")).unwrap();
+
+        let resolver = MockResolver {
+            home: Some(home.clone()),
+            bins: vec![bin1.clone(), bin2.clone()],
+            libs: vec![],
+        };
+
+        // %home expansion
+        let rules = Rule::allow_from_path(Permissions::READ, "%home/foo/bar", &resolver).unwrap();
+        assert_eq!(
+            rules,
+            vec![Rule::Allow(
+                Permissions::READ,
+                std::fs::canonicalize(home.join("foo/bar")).unwrap()
+            )]
+        );
+
+        // %system_bins expansion returns two rules
+        let rules = Rule::allow_from_path(Permissions::READ, "%system_bins/foo", &resolver).unwrap();
+        assert_eq!(
+            rules,
+            vec![
+                Rule::Allow(Permissions::READ, std::fs::canonicalize(bin1.join("foo")).unwrap()),
+                Rule::Allow(Permissions::READ, std::fs::canonicalize(bin2.join("foo")).unwrap()),
+            ]
         );
     }
 }
