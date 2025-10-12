@@ -56,6 +56,17 @@ pub struct RuleSet {
     pub rules: Vec<Rule>,
 }
 
+impl RuleSet {
+    pub fn allows_path(&self, path: &Path, perms: Permissions) -> bool {
+        for rule in &self.rules {
+            if rule.allows_path(path, perms) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 pub trait PathResolver {
     fn home_dir(&self) -> Option<PathBuf>;
     fn system_bins(&self) -> Vec<PathBuf>;
@@ -166,6 +177,24 @@ impl Rule {
             rules.push(Rule::Allow(perms, canon));
         }
         Ok(rules)
+    }
+
+    pub fn allows_path(&self, path: &Path, perms: Permissions) -> bool {
+        if !path.is_absolute() {
+            panic!("[BUG] Path must be absolute: {:?}", path);
+        }
+        match self {
+            Rule::Allow(rule_perms, rule_path) => {
+                if !rule_perms.contains(perms) {
+                    return false;
+                }
+                if let Ok(canon_path) = std::fs::canonicalize(path) {
+                    canon_path.starts_with(rule_path)
+                } else {
+                    false
+                }
+            }
+        }
     }
 }
 
@@ -349,5 +378,96 @@ mod tests {
                 Rule::Allow(Permissions::READ, std::fs::canonicalize(bin2.join("foo")).unwrap()),
             ]
         );
+    }
+
+    #[test]
+    fn test_allows_path_basic_perms() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let dir = root.join("allowed/dir");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("file.txt");
+        fs::write(&file, b"hi").unwrap();
+
+        let resolver = MockResolver { home: None, bins: vec![], libs: vec![] };
+        let rules = Rule::allow_from_path(Permissions::READ | Permissions::WRITE, root.join("allowed").to_str().unwrap(), &resolver).unwrap();
+        let rule = rules.into_iter().next().unwrap();
+
+        assert!(rule.allows_path(&file, Permissions::READ));
+        assert!(rule.allows_path(&file, Permissions::WRITE));
+        assert!(!rule.allows_path(&file, Permissions::EXECUTE));
+    }
+
+    #[test]
+    fn test_allows_path_symlink_inside_allowed() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let real = root.join("real");
+        fs::create_dir_all(real.join("sub")).unwrap();
+        let target = real.join("sub/file.txt");
+        fs::write(&target, "").unwrap();
+        let alias = root.join("alias");
+        symlink(&real, &alias).unwrap();
+
+        let resolver = MockResolver { home: None, bins: vec![], libs: vec![] };
+        let rules = Rule::allow_from_path(Permissions::READ, real.to_str().unwrap(), &resolver).unwrap();
+        let rule = rules.into_iter().next().unwrap();
+
+        // Symlink path should resolve to real path and be allowed
+        let path_via_alias = alias.join("sub/file.txt");
+        assert!(rule.allows_path(&path_via_alias, Permissions::READ));
+    }
+
+    #[test]
+    fn test_allows_path_symlink_escape_denied() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let allowed = root.join("allowed");
+        fs::create_dir_all(&allowed).unwrap();
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let secret = outside.join("secret.txt");
+        fs::write(&secret, "").unwrap();
+
+        let link = allowed.join("link_to_outside");
+        symlink(&outside, &link).unwrap();
+
+        let resolver = MockResolver { home: None, bins: vec![], libs: vec![] };
+        let rules = Rule::allow_from_path(Permissions::READ, allowed.to_str().unwrap(), &resolver).unwrap();
+        let rule = rules.into_iter().next().unwrap();
+
+        let path_via_link = link.join("secret.txt");
+        assert!(!rule.allows_path(&path_via_link, Permissions::READ));
+    }
+
+    #[test]
+    fn test_allows_path_nonexistent_returns_false() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let allowed = root.join("allowed");
+        fs::create_dir_all(&allowed).unwrap();
+        let missing = allowed.join("missing.txt");
+
+        let resolver = MockResolver { home: None, bins: vec![], libs: vec![] };
+        let rules = Rule::allow_from_path(Permissions::READ, allowed.to_str().unwrap(), &resolver).unwrap();
+        let rule = rules.into_iter().next().unwrap();
+        assert!(!rule.allows_path(&missing, Permissions::READ));
+    }
+
+    #[test]
+    fn test_allows_path_file_specific() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let file = root.join("exact.txt");
+        fs::write(&file, "").unwrap();
+
+        let resolver = MockResolver { home: None, bins: vec![], libs: vec![] };
+        let rules = Rule::allow_from_path(Permissions::READ, file.to_str().unwrap(), &resolver).unwrap();
+        let rule = rules.into_iter().next().unwrap();
+
+        assert!(rule.allows_path(&file, Permissions::READ));
+        let other = root.join("other.txt");
+        fs::write(&other, b"no").unwrap();
+        assert!(!rule.allows_path(&other, Permissions::READ));
     }
 }
