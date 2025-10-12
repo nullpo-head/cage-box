@@ -18,6 +18,17 @@ use std::process::Command;
 use tempfile::tempdir;
 use std::fs::File;
 use std::io::Write;
+use std::sync::mpsc;
+use std::time::Duration;
+
+fn run_with_timeout<F: FnOnce() + Send + 'static>(dur: Duration, f: F) {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        f();
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(dur).expect("integration test timeout");
+}
 
 fn bin_path() -> String {
     env!("CARGO_BIN_EXE_cage-box").to_string()
@@ -25,87 +36,93 @@ fn bin_path() -> String {
 
 #[test]
 fn integration_allow_tempfile_reads() {
-    let bin = bin_path();
+    run_with_timeout(Duration::from_secs(3), || {
+        let bin = bin_path();
 
-    let dir = tempdir().expect("create tempdir");
-    let file_path = dir.path().join("secret.txt");
-    let mut f = File::create(&file_path).expect("create file");
-	const EXPECTED_CONTENT: &str = "hello-from-cage-box";
-	write!(f, "{}", EXPECTED_CONTENT).expect("write file");
+        let dir = tempdir().expect("create tempdir");
+        let file_path = dir.path().join("secret.txt");
+        let mut f = File::create(&file_path).expect("create file");
+        const EXPECTED_CONTENT: &str = "hello-from-cage-box";
+        write!(f, "{}", EXPECTED_CONTENT).expect("write file");
 
-	let out = Command::new(&bin)
-		.args(&[
-			"--allow-path",
-			"%system_bins@rx",
-			"--allow-path",
-			"%system_libs@r",
-			"--allow-path",
-			file_path.to_str().unwrap(),
-			"--",
-			"/bin/cat",
-			file_path.to_str().unwrap(),
-		])
-		.output()
-		.expect("failed to run cage-box");
+        let out = Command::new(&bin)
+            .args(&[
+                "--allow-path",
+                "%system_bins@rx",
+                "--allow-path",
+                "%system_libs@r",
+                "--allow-path",
+                file_path.to_str().unwrap(),
+                "--",
+                "/bin/cat",
+                file_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("failed to run cage-box");
 
-	let stderr = String::from_utf8_lossy(&out.stderr);
-	assert!(out.status.success(), "expected success, got stderr: {}", stderr);
-	let stdout = String::from_utf8_lossy(&out.stdout);
-	assert_eq!(stdout, EXPECTED_CONTENT, "expected file contents");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "expected success, got stderr: {}", stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(stdout, EXPECTED_CONTENT, "expected file contents");
+    });
 }
 
 #[test]
 fn integration_deny_tempfile_blocks() {
-    let bin = bin_path();
+    run_with_timeout(Duration::from_secs(3), || {
+        let bin = bin_path();
 
-    let dir = tempdir().expect("create tempdir");
-    let file_path = dir.path().join("secret.txt");
-    let mut f = File::create(&file_path).expect("create file");
-    write!(f, "hello-from-cage-box").expect("write file");
+        let dir = tempdir().expect("create tempdir");
+        let file_path = dir.path().join("secret.txt");
+        let mut f = File::create(&file_path).expect("create file");
+        write!(f, "hello-from-cage-box").expect("write file");
 
-    let out = Command::new(&bin)
-        .args(&[
-            "--allow-path",
-            "%system_bins@rx",
-            "--allow-path",
-            "%system_libs@r",
-            "--",
-            "/bin/cat",
-            file_path.to_str().unwrap(),
-        ])
-        .output()
-        .expect("failed to run cage-box");
+        let out = Command::new(&bin)
+            .args(&[
+                "--allow-path",
+                "%system_bins@rx",
+                "--allow-path",
+                "%system_libs@r",
+                "--",
+                "/bin/cat",
+                file_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("failed to run cage-box");
 
-    assert!(!out.status.success(), "expected non-zero exit for denied access");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("Permission denied"), "expected permission denied message, got: {}", stderr);
+        assert!(!out.status.success(), "expected non-zero exit for denied access");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("Permission denied"), "expected permission denied message, got: {}", stderr);
+    });
 }
 
 // integration test to execute `chmod` command and confirm it's denied as well
 #[test]
 fn integration_deny_chmod_blocks() {
-    let bin = bin_path();
+    run_with_timeout(Duration::from_secs(3), || {
+        let bin = bin_path();
 
-    let dir = tempdir().expect("create tempdir");
-    let file_path = dir.path().join("secret.txt");
-    let mut f = File::create(&file_path).expect("create file");
-    write!(f, "hello-from-cage-box").expect("write file");
+        let dir = tempdir().expect("create tempdir");
+        let file_path = dir.path().join("secret.txt");
+        let mut f = File::create(&file_path).expect("create file");
+        write!(f, "hello-from-cage-box").expect("write file");
 
-    let out = Command::new(&bin)
-        .args(&[
-            "--allow-path",
-            "%system_bins@rx",
-            "--allow-path",
-            "%system_libs@r",
-            "--",
-            "/bin/chmod",
-            "0777",
-            file_path.to_str().unwrap(),
-        ])
-        .output()
-        .expect("failed to run cage-box");
+        let out = Command::new(&bin)
+            .args(&[
+                "--allow-path",
+                "%system_bins@rx",
+                "--allow-path",
+                "%system_libs@r",
+                "--",
+                "/bin/chmod",
+                "0777",
+                file_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("failed to run cage-box");
 
-    assert!(!out.status.success(), "expected non-zero exit for denied access");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("Operation not permitted"), "expected permission denied message, got: {}", stderr);
+        assert!(!out.status.success(), "expected non-zero exit for denied access");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("Operation not permitted"), "expected permission denied message, got: {}", stderr);
+    });
 }
