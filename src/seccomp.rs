@@ -14,12 +14,88 @@
  * limitations under the License.
  **/
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use libseccomp::{ScmpAction, ScmpFilterContext, ScmpNotifReq, ScmpSyscall};
 use log::{debug, warn};
 use nix::errno::Errno;
 use nix::sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags};
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
+use std::path::PathBuf;
+use thiserror::Error;
+
+use nix::sys::uio::{RemoteIoVec, process_vm_readv};
+use nix::unistd::Pid;
+use std::io::IoSliceMut;
+
+/// Errors while peeking into a target process (reading memory, etc.).
+#[derive(Debug, Error)]
+pub enum PeekError {
+    /// Expected runtime error to propagate as a syscall error
+    /// (e.g., invalid user pointer EFAULT/EINVAL, permission EACCES/EPERM).
+    #[error("Syscall error: {0}")]
+    SyscallError(#[from] Errno),
+    /// Unrecoverable internal error that likely indicates a bug or unexpected environment.
+    #[error(transparent)]
+    Unexpected(#[from] anyhow::Error),
+}
+
+/// Copies a null-terminated string from another process's address space.
+/// The returned buffer excludes the terminating NUL byte.
+///
+/// The function imposes a maximum length limit (4096 bytes) to avoid
+/// unbounded reads.
+pub fn copy_process_string(
+    pid: Pid,
+    remote_addr: usize,
+) -> std::result::Result<Vec<u8>, PeekError> {
+    const MAX_LEN: usize = 4096; // an arbitrary sanity limit
+    const CHUNK: usize = 256;
+
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+
+    while out.len() < MAX_LEN {
+        let read_len = CHUNK.min(MAX_LEN - out.len());
+        let mut buf = vec![0u8; read_len];
+
+        let mut local = [IoSliceMut::new(&mut buf)];
+        let remote = [RemoteIoVec {
+            base: remote_addr.saturating_add(offset),
+            len: read_len,
+        }];
+
+        let nread = process_vm_readv(pid, &mut local, &remote).map_err(|e| match e {
+            Errno::EPERM => {
+                // This shouldn't happen since we are the parent of pid
+                PeekError::Unexpected(anyhow!("permission denied reading from process {}", pid))
+            }
+            // ESRCH means the process doesn't exist. Let the caller stop syscall handling with EINVAL.
+            Errno::ESRCH => PeekError::SyscallError(Errno::EINVAL),
+            _ => PeekError::SyscallError(e),
+        })?;
+
+        // Truncate buf to the actual amount read
+        let got = &buf[..nread.min(buf.len())];
+        if let Some(pos) = got.iter().position(|&c| c == 0) {
+            out.extend_from_slice(&got[..pos]);
+            return Ok(out);
+        } else {
+            out.extend_from_slice(got);
+            offset = offset.saturating_add(got.len());
+        }
+    }
+
+    Err(PeekError::SyscallError(Errno::ENAMETOOLONG))
+}
+
+/// Returns the working directory of the process with the given PID.
+pub fn get_process_cwd(pid: Pid) -> std::result::Result<PathBuf, PeekError> {
+    let link_path = format!("/proc/{}/cwd", pid.as_raw());
+    std::fs::read_link(&link_path).map_err(|_| {
+        // The target process does not need fine-grained errors coming from here
+        PeekError::SyscallError(Errno::EINVAL)
+    })
+}
 
 /// Sets up a seccomp filter that notifies on the specified syscalls.  Returns
 /// the notification file descriptor of the installed filter.  You can handle
@@ -113,7 +189,7 @@ mod tests {
     use log::{debug, error};
     use nix::libc;
     use nix::sys::signal;
-    use nix::unistd::{ForkResult, fork};
+    use nix::unistd::{ForkResult, Pid, fork, getpid};
     use std::ffi::CString;
     use std::os::fd::AsFd;
     use std::os::unix::ffi::OsStrExt;
@@ -121,6 +197,114 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn test_copy_process_string_success() {
+        let _ = env_logger::builder().is_test(true).try_init();
+
+        let s = CString::new("/tmp/hello-world").unwrap();
+        let ptr = s.as_ptr() as usize;
+        let pid = getpid();
+
+        // Safety: s lives in this scope, so ptr remains valid for the call
+        let bytes = copy_process_string(pid, ptr).expect("should copy from self");
+        assert_eq!(bytes, b"/tmp/hello-world");
+    }
+
+    #[test]
+    fn test_copy_process_string_fault_address() {
+        let _ = env_logger::builder().is_test(true).try_init();
+
+        let pid = getpid();
+        let res = copy_process_string(pid, 1);
+        match res {
+            Err(PeekError::SyscallError(Errno::EFAULT)) => {}
+            other => panic!("expected EFAULT, got: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_copy_process_string_nonexistent_pid() {
+        let _ = env_logger::builder().is_test(true).try_init();
+
+        let bogus = Pid::from_raw(999_999);
+        let s = CString::new("/etc/passwd").unwrap();
+        let res = copy_process_string(bogus, s.as_ptr() as usize);
+        match res {
+            Err(PeekError::SyscallError(Errno::EINVAL)) => {}
+            other => panic!("expected EINVAL for nonexistent pid, got: {:?}", other),
+        }
+    }
+
+    // Attempt to trigger a permission error by reading from a likely-protected PID (1).
+    // On some systems this may behave differently; this test validates we map it to UnexpectedError.
+    #[test]
+    fn test_copy_process_string_perm_error_like() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let pid1 = Pid::from_raw(1);
+        // Address value shouldn't matter if permission is denied early by kernel
+        let res = copy_process_string(pid1, 1);
+        match res {
+            Err(PeekError::Unexpected(_)) => {}
+            other => panic!(
+                "expected UnexpectedError for perm-like error, got: {:?}",
+                other
+            ),
+        }
+    }
+
+    #[test]
+    fn test_copy_process_string_enametoolong_long_string() {
+        let _ = env_logger::builder().is_test(true).try_init();
+
+        // Build a long string that exceeds the MAX_LEN used by copy_process_string (4096)
+        let long_bytes = vec![b'a'; 5000];
+        let s = CString::new(long_bytes).unwrap();
+        let ptr = s.as_ptr() as usize;
+        let pid = getpid();
+
+        let res = copy_process_string(pid, ptr);
+        match res {
+            Err(PeekError::SyscallError(Errno::ENAMETOOLONG)) => {}
+            other => panic!("expected ENAMETOOLONG, got: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_copy_process_string_enametoolong_exact_limit() {
+        let _ = env_logger::builder().is_test(true).try_init();
+
+        // Exactly MAX_LEN bytes without a NUL within the first MAX_LEN
+        let exact_bytes = vec![b'a'; 4096];
+        let s = CString::new(exact_bytes).unwrap();
+        let ptr = s.as_ptr() as usize;
+        let pid = getpid();
+
+        let res = copy_process_string(pid, ptr);
+        match res {
+            Err(PeekError::SyscallError(Errno::ENAMETOOLONG)) => {}
+            other => panic!("expected ENAMETOOLONG at exact limit, got: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_get_process_cwd_self() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let pid = getpid();
+        let cwd_from_proc = get_process_cwd(pid).expect("cwd should be readable for self");
+        let cwd_from_env = std::env::current_dir().expect("current_dir should succeed");
+        assert_eq!(cwd_from_proc, cwd_from_env);
+    }
+
+    #[test]
+    fn test_get_process_cwd_nonexistent() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let bogus = Pid::from_raw(999_999);
+        match get_process_cwd(bogus) {
+            Err(PeekError::SyscallError(_)) => {}
+            other => panic!("expected recoverable error, got: {:?}", other),
+        }
+    }
 
     #[test]
     fn test_chmod_is_denied() {
