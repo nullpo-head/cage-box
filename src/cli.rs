@@ -13,9 +13,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  **/
-
 use crate::rules::Permissions;
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use clap::Parser;
 use clap_verbosity_flag::{InfoLevel, Verbosity};
 use std::str::FromStr;
@@ -48,14 +47,17 @@ impl FromStr for AllowedPath {
             _ => Permissions::READ | Permissions::WRITE | Permissions::EXECUTE,
         };
 
-        Ok(AllowedPath { path: path_part, perms })
+        Ok(AllowedPath {
+            path: path_part,
+            perms,
+        })
     }
 }
 
 #[derive(Parser, Debug)]
 #[command(
     name = "cage-box",
-    about = "A rootless sandbox for running untrusted applications.",
+    about = "A rootless sandbox for running untrusted applications."
 )]
 pub struct Cli {
     #[arg(
@@ -66,10 +68,7 @@ pub struct Cli {
     )]
     pub allow: Vec<AllowedPath>,
 
-    #[arg(
-        name = "COMMAND",
-        help = "The command to execute in the sandbox"
-    )]
+    #[arg(name = "COMMAND", help = "The command to execute in the sandbox")]
     pub command: String,
     pub args: Vec<String>,
 
@@ -80,8 +79,8 @@ pub struct Cli {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::str::FromStr;
     use crate::rules::Permissions;
+    use std::str::FromStr;
 
     #[test]
     fn parse_with_permissions() {
@@ -94,7 +93,10 @@ mod tests {
     fn parse_without_permissions_defaults_all() {
         let ap = AllowedPath::from_str("/path/to/file").unwrap();
         assert_eq!(ap.path, "/path/to/file");
-        assert_eq!(ap.perms, Permissions::READ | Permissions::WRITE | Permissions::EXECUTE);
+        assert_eq!(
+            ap.perms,
+            Permissions::READ | Permissions::WRITE | Permissions::EXECUTE
+        );
     }
 
     #[test]
@@ -108,7 +110,10 @@ mod tests {
     fn parse_trailing_at_defaults_all() {
         let ap = AllowedPath::from_str("/path/to/file@").unwrap();
         assert_eq!(ap.path, "/path/to/file");
-        assert_eq!(ap.perms, Permissions::READ | Permissions::WRITE | Permissions::EXECUTE);
+        assert_eq!(
+            ap.perms,
+            Permissions::READ | Permissions::WRITE | Permissions::EXECUTE
+        );
     }
 
     #[test]

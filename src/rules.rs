@@ -13,7 +13,6 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  **/
-
 use anyhow::{Result, anyhow, bail};
 use bitflags::bitflags;
 use std::env;
@@ -201,9 +200,9 @@ impl Rule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
     use std::fs;
     use std::os::unix::fs::symlink;
+    use tempfile::TempDir;
 
     struct MockResolver {
         home: Option<PathBuf>,
@@ -324,14 +323,20 @@ mod tests {
         let rules = Rule::allow_from_path(Permissions::READ, "rel/dir", &resolver).unwrap();
         assert_eq!(
             rules,
-            vec![Rule::Allow(Permissions::READ, std::fs::canonicalize(&rel_dir).unwrap())]
+            vec![Rule::Allow(
+                Permissions::READ,
+                std::fs::canonicalize(&rel_dir).unwrap()
+            )]
         );
 
         // Relative symlink canonicalization
         let rules = Rule::allow_from_path(Permissions::READ, "rel/link", &resolver).unwrap();
         assert_eq!(
             rules,
-            vec![Rule::Allow(Permissions::READ, std::fs::canonicalize(&rel_link).unwrap())]
+            vec![Rule::Allow(
+                Permissions::READ,
+                std::fs::canonicalize(&rel_link).unwrap()
+            )]
         );
 
         // restore cwd
@@ -370,12 +375,19 @@ mod tests {
         );
 
         // %system_bins expansion returns two rules
-        let rules = Rule::allow_from_path(Permissions::READ, "%system_bins/foo", &resolver).unwrap();
+        let rules =
+            Rule::allow_from_path(Permissions::READ, "%system_bins/foo", &resolver).unwrap();
         assert_eq!(
             rules,
             vec![
-                Rule::Allow(Permissions::READ, std::fs::canonicalize(bin1.join("foo")).unwrap()),
-                Rule::Allow(Permissions::READ, std::fs::canonicalize(bin2.join("foo")).unwrap()),
+                Rule::Allow(
+                    Permissions::READ,
+                    std::fs::canonicalize(bin1.join("foo")).unwrap()
+                ),
+                Rule::Allow(
+                    Permissions::READ,
+                    std::fs::canonicalize(bin2.join("foo")).unwrap()
+                ),
             ]
         );
     }
@@ -389,8 +401,17 @@ mod tests {
         let file = dir.join("file.txt");
         fs::write(&file, b"hi").unwrap();
 
-        let resolver = MockResolver { home: None, bins: vec![], libs: vec![] };
-        let rules = Rule::allow_from_path(Permissions::READ | Permissions::WRITE, root.join("allowed").to_str().unwrap(), &resolver).unwrap();
+        let resolver = MockResolver {
+            home: None,
+            bins: vec![],
+            libs: vec![],
+        };
+        let rules = Rule::allow_from_path(
+            Permissions::READ | Permissions::WRITE,
+            root.join("allowed").to_str().unwrap(),
+            &resolver,
+        )
+        .unwrap();
         let rule = rules.into_iter().next().unwrap();
 
         assert!(rule.allows_path(&file, Permissions::READ));
@@ -409,8 +430,13 @@ mod tests {
         let alias = root.join("alias");
         symlink(&real, &alias).unwrap();
 
-        let resolver = MockResolver { home: None, bins: vec![], libs: vec![] };
-        let rules = Rule::allow_from_path(Permissions::READ, real.to_str().unwrap(), &resolver).unwrap();
+        let resolver = MockResolver {
+            home: None,
+            bins: vec![],
+            libs: vec![],
+        };
+        let rules =
+            Rule::allow_from_path(Permissions::READ, real.to_str().unwrap(), &resolver).unwrap();
         let rule = rules.into_iter().next().unwrap();
 
         // Symlink path should resolve to real path and be allowed
@@ -432,8 +458,13 @@ mod tests {
         let link = allowed.join("link_to_outside");
         symlink(&outside, &link).unwrap();
 
-        let resolver = MockResolver { home: None, bins: vec![], libs: vec![] };
-        let rules = Rule::allow_from_path(Permissions::READ, allowed.to_str().unwrap(), &resolver).unwrap();
+        let resolver = MockResolver {
+            home: None,
+            bins: vec![],
+            libs: vec![],
+        };
+        let rules =
+            Rule::allow_from_path(Permissions::READ, allowed.to_str().unwrap(), &resolver).unwrap();
         let rule = rules.into_iter().next().unwrap();
 
         let path_via_link = link.join("secret.txt");
@@ -448,8 +479,13 @@ mod tests {
         fs::create_dir_all(&allowed).unwrap();
         let missing = allowed.join("missing.txt");
 
-        let resolver = MockResolver { home: None, bins: vec![], libs: vec![] };
-        let rules = Rule::allow_from_path(Permissions::READ, allowed.to_str().unwrap(), &resolver).unwrap();
+        let resolver = MockResolver {
+            home: None,
+            bins: vec![],
+            libs: vec![],
+        };
+        let rules =
+            Rule::allow_from_path(Permissions::READ, allowed.to_str().unwrap(), &resolver).unwrap();
         let rule = rules.into_iter().next().unwrap();
         assert!(!rule.allows_path(&missing, Permissions::READ));
     }
@@ -461,8 +497,13 @@ mod tests {
         let file = root.join("exact.txt");
         fs::write(&file, "").unwrap();
 
-        let resolver = MockResolver { home: None, bins: vec![], libs: vec![] };
-        let rules = Rule::allow_from_path(Permissions::READ, file.to_str().unwrap(), &resolver).unwrap();
+        let resolver = MockResolver {
+            home: None,
+            bins: vec![],
+            libs: vec![],
+        };
+        let rules =
+            Rule::allow_from_path(Permissions::READ, file.to_str().unwrap(), &resolver).unwrap();
         let rule = rules.into_iter().next().unwrap();
 
         assert!(rule.allows_path(&file, Permissions::READ));

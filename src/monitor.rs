@@ -13,7 +13,6 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  **/
-
 use anyhow::{Context, Result};
 use libseccomp::{ScmpNotifReq, ScmpNotifResp, ScmpSyscall, error::SeccompErrno};
 use log::{debug, error, warn};

@@ -13,13 +13,12 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  **/
-
-use std::process::Command;
-use tempfile::tempdir;
 use std::fs::File;
 use std::io::Write;
+use std::process::Command;
 use std::sync::mpsc;
 use std::time::Duration;
+use tempfile::tempdir;
 
 fn run_with_timeout<F: FnOnce() + Send + 'static>(dur: Duration, f: F) {
     let (tx, rx) = mpsc::channel();
@@ -61,7 +60,11 @@ fn integration_allow_tempfile_reads() {
             .expect("failed to run cage-box");
 
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "expected success, got stderr: {}", stderr);
+        assert!(
+            out.status.success(),
+            "expected success, got stderr: {}",
+            stderr
+        );
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert_eq!(stdout, EXPECTED_CONTENT, "expected file contents");
     });
@@ -90,13 +93,19 @@ fn integration_deny_tempfile_blocks() {
             .output()
             .expect("failed to run cage-box");
 
-        assert!(!out.status.success(), "expected non-zero exit for denied access");
+        assert!(
+            !out.status.success(),
+            "expected non-zero exit for denied access"
+        );
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains("Permission denied"), "expected permission denied message, got: {}", stderr);
+        assert!(
+            stderr.contains("Permission denied"),
+            "expected permission denied message, got: {}",
+            stderr
+        );
     });
 }
 
-// integration test to execute `chmod` command and confirm it's denied as well
 #[test]
 fn integration_deny_chmod_blocks() {
     run_with_timeout(Duration::from_secs(3), || {
@@ -121,8 +130,15 @@ fn integration_deny_chmod_blocks() {
             .output()
             .expect("failed to run cage-box");
 
-        assert!(!out.status.success(), "expected non-zero exit for denied access");
+        assert!(
+            !out.status.success(),
+            "expected non-zero exit for denied access"
+        );
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains("Operation not permitted"), "expected permission denied message, got: {}", stderr);
+        assert!(
+            stderr.contains("Operation not permitted"),
+            "expected permission denied message, got: {}",
+            stderr
+        );
     });
 }
