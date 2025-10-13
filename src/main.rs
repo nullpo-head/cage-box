@@ -118,7 +118,7 @@ fn main() -> Result<()> {
         .pop()
         .with_context(|| "No notification fd was sent from the child")?;
 
-    start_monitoring(notif_fd);
+    start_monitoring(notif_fd, ruleset.clone());
 
     // Let the child do exec
     uxsock_parent.ping()?;
