@@ -14,52 +14,33 @@
  * limitations under the License.
  **/
 use anyhow::{Context, Result};
-use libseccomp::{ScmpNotifReq, ScmpNotifResp, ScmpSyscall, error::SeccompErrno};
-use log::{debug, error, warn};
-use std::{
-    collections::HashMap,
-    os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd},
-    sync::LazyLock,
+use libseccomp::{ScmpNotifReq, ScmpNotifResp, error::SeccompErrno};
+use log::{debug, error};
+use nix::errno::Errno;
+use std::ffi::CString;
+use std::os::{
+    fd::{AsFd, AsRawFd, OwnedFd, RawFd},
+    unix::ffi::OsStringExt,
 };
-use strum::IntoEnumIterator;
-use strum_macros::{EnumIter, IntoStaticStr};
+use std::path::PathBuf;
 
 use crate::rules::{Permissions, RuleSet};
 use crate::seccomp::{
-    self, PeekError, copy_process_string, get_process_cwd, monitor_seccomp_notifications,
+    self, PeekError, copy_process_path, get_process_cwd, monitor_seccomp_notifications,
 };
-use nix::{errno::Errno, unistd::Pid};
-use std::ffi::CString;
-use std::os::unix::ffi::OsStrExt;
 
 /// Enumeration of syscalls we should monitor, which are not covered by
 /// Landlock. This list is not exhaustive yet.
-#[derive(Clone, EnumIter, IntoStaticStr)]
-#[strum(serialize_all = "lowercase")]
-enum MonitoredSyscall {
-    Chmod,
-    Fchmod,
-    Fchmodat,
-}
-
-static SYSCALL_TABLE: LazyLock<HashMap<i32, MonitoredSyscall>> = LazyLock::new(|| {
-    let mut m = HashMap::new();
-    for syscall in MonitoredSyscall::iter() {
-        let name: &'static str = syscall.clone().into();
-        debug!("Mapping syscall name: {}", name);
-        let nr = ScmpSyscall::from_name(name)
-            .expect("Invalid syscall name")
-            .as_raw_syscall();
-        debug!("Mapping syscall number: {}", nr);
-        m.insert(nr, syscall);
-    }
-    m
-});
+static SYSCALL_TO_MONITOR: &[i32] = &[
+    libc::SYS_chmod as i32,
+    libc::SYS_fchmod as i32,
+    libc::SYS_fchmodat as i32,
+];
 
 /// Sets up the seccomp notification filter and returns the notification file
 /// descriptor of the installed filter.
 pub fn setup_seccomp_filter() -> Result<RawFd> {
-    let notif_fd = seccomp::setup_seccomp_filter(SYSCALL_TABLE.keys().copied())
+    let notif_fd = seccomp::setup_seccomp_filter(SYSCALL_TO_MONITOR.iter().copied())
         .with_context(|| format!("Failed to setup seccomp filter"))?;
 
     Ok(notif_fd)
@@ -70,18 +51,19 @@ pub fn start_monitoring(notif_fd: OwnedFd, ruleset: RuleSet) {
     let _ = std::thread::spawn(move || {
         monitor_seccomp_notifications(notif_fd.as_fd(), |req| {
             debug!("Received seccomp notification: {:?}", req);
-            let result = match handle_path_syscall(notif_fd.as_fd(), req, &ruleset) {
-                Ok(errno) => errno,
-                Err(e) => {
-                    warn!("[monitor] Failed to handle syscall: {:?}", e);
-                    Errno::EINVAL
+            let result = match handle_path_syscall(req, &ruleset) {
+                Ok(()) => 0,
+                Err(SyscallError::Errno(errno)) => errno as i32,
+                Err(SyscallError::Unexpected(e)) => {
+                    error!("[BUG][monitor] Failed to handle syscall: {:?}", e);
+                    Errno::EINVAL as i32
                 }
-            } as i32;
+            };
             let resp = ScmpNotifResp::new(req.id, 0, -result, 0);
             match resp.respond(notif_fd.as_raw_fd()) {
                 Err(e) if e.errno() == Some(SeccompErrno::EINVAL) => {
                     error!(
-                        "[monitor] Failed to send seccomp response in an unexpected way: {}",
+                        "[BUG][monitor] Failed to send seccomp response in an unexpected way: {}",
                         e
                     );
                 }
@@ -92,74 +74,90 @@ pub fn start_monitoring(notif_fd: OwnedFd, ruleset: RuleSet) {
     });
 }
 
-fn handle_path_syscall(
-    notif_fd: BorrowedFd,
-    req: ScmpNotifReq,
-    ruleset: &RuleSet,
-) -> Result<Errno> {
-    let nr = req.data.syscall.as_raw_syscall();
-    let Some(mon) = SYSCALL_TABLE.get(&nr) else {
-        let resp = ScmpNotifResp::new(req.id, 0, (-libc::EPERM).into(), 0);
-        if let Err(e) = resp.respond(notif_fd.as_raw_fd()) {
-            warn!("[monitor] Failed to send seccomp response: {}", e);
-        }
-        return Ok(Errno::EPERM);
-    };
+#[derive(Debug, thiserror::Error)]
+enum SyscallError {
+    /// Expected runtime error to be returned as an errno
+    #[error("Syscall error: {0}")]
+    Errno(Errno),
+    /// Unrecoverable internal error that likely indicates a bug or unexpected environment.
+    #[error(transparent)]
+    Unexpected(anyhow::Error),
+}
 
-    match mon {
-        MonitoredSyscall::Chmod => {
-            let pid = Pid::from_raw(req.pid as i32);
-            let path_ptr = req.data.args[0] as usize;
-            let mode = req.data.args[1] as libc::mode_t;
-
-            let path_bytes = match copy_process_string(pid, path_ptr) {
-                Ok(b) => b,
-                Err(PeekError::SyscallError(errno)) => {
-                    return Ok(errno);
-                }
-                Err(PeekError::Unexpected(e)) => {
-                    return Err(e.context("[monitor] Unexpected error reading path"));
-                }
-            };
-            let path_os = std::ffi::OsStr::from_bytes(&path_bytes);
-            let mut path_buf = std::path::PathBuf::from(path_os);
-
-            if !path_buf.is_absolute() {
-                match get_process_cwd(pid) {
-                    Ok(cwd) => {
-                        path_buf = cwd.join(path_buf);
-                    }
-                    Err(PeekError::SyscallError(errno)) => {
-                        return Ok(errno);
-                    }
-                    Err(PeekError::Unexpected(e)) => {
-                        return Err(e.context("[monitor] Unexpected error reading path"));
-                    }
-                }
-            }
-
-            if !ruleset.allows_path(&path_buf, Permissions::WRITE) {
-                return Ok(Errno::EPERM);
-            }
-
-            // Emulate chmod on behalf of the target
-            let cstr = match CString::new(path_buf.as_os_str().as_bytes()) {
-                Ok(c) => c,
-                Err(_) => {
-                    return Ok(Errno::EINVAL);
-                }
-            };
-            let ret = unsafe { libc::chmod(cstr.as_ptr(), mode) };
-            if ret == 0 {
-                return Ok(Errno::from_raw(0));
-            } else {
-                return Ok(Errno::from_raw(-ret));
-            }
-        }
-        _ => {
-            return Ok(Errno::EPERM);
+impl From<PeekError> for SyscallError {
+    fn from(e: PeekError) -> Self {
+        match e {
+            PeekError::SyscallError(errno) => SyscallError::Errno(errno),
+            PeekError::Unexpected(err) => SyscallError::Unexpected(err),
         }
     }
 }
 
-// e2e tests live under tests/ integration suite
+impl From<anyhow::Error> for SyscallError {
+    fn from(e: anyhow::Error) -> Self {
+        match e.downcast_ref::<PeekError>() {
+            Some(PeekError::SyscallError(errno)) => SyscallError::Errno(errno.clone()),
+            Some(PeekError::Unexpected(_)) => SyscallError::from(e),
+            None => SyscallError::Unexpected(e),
+        }
+    }
+}
+
+/// Helper to convert a syscall return value to Result
+fn syscall(ret: i32) -> std::result::Result<(), SyscallError> {
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(SyscallError::Errno(Errno::from_raw(-ret)))
+    }
+}
+
+fn resolve_path_at(
+    pid: u32,
+    dirfd: u64,
+    pathname_ptr: u64,
+) -> std::result::Result<PathBuf, SyscallError> {
+    let path_buf = copy_process_path(pid, pathname_ptr)
+        .with_context(|| "[monitor] Failed to read path string from the target")?;
+    if path_buf.is_absolute() {
+        return Ok(path_buf);
+    }
+    let dir_path = if dirfd as i32 == libc::AT_FDCWD {
+        get_process_cwd(pid).with_context(|| "[monitor] Failed to get process cwd")?
+    } else {
+        unimplemented!()
+    };
+    if !dir_path.is_dir() {
+        return Err(SyscallError::Errno(Errno::ENOTDIR));
+    }
+    Ok(dir_path.join(path_buf))
+}
+
+fn to_cstr(p: PathBuf) -> std::result::Result<CString, SyscallError> {
+    let os_str = p.into_os_string();
+    let bytes = os_str.into_vec();
+    CString::new(bytes).map_err(|_| SyscallError::Errno(Errno::EINVAL))
+}
+
+fn handle_path_syscall(
+    req: ScmpNotifReq,
+    ruleset: &RuleSet,
+) -> std::result::Result<(), SyscallError> {
+    match req.data.syscall.as_raw_syscall() as i64 {
+        libc::SYS_chmod => {
+            let path_buf = resolve_path_at(req.pid, libc::AT_FDCWD as u64, req.data.args[0])?;
+
+            if !ruleset.allows_path(&path_buf, Permissions::WRITE) {
+                return Err(SyscallError::Errno(Errno::EPERM));
+            }
+
+            let cstr = to_cstr(path_buf)?;
+            let mode = req.data.args[1] as libc::mode_t;
+            // SAFETY: cstr is a valid C string
+            return syscall(unsafe { libc::chmod(cstr.as_ptr(), mode) });
+        }
+        _ => {
+            return Err(SyscallError::Errno(Errno::EPERM));
+        }
+    }
+}
