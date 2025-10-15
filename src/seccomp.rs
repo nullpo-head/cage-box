@@ -44,10 +44,7 @@ pub enum PeekError {
 ///
 /// The function imposes a maximum length limit (4096 bytes) to avoid
 /// unbounded reads.
-pub fn copy_process_string(
-    pid: u32,
-    remote_addr: u64,
-) -> std::result::Result<Vec<u8>, PeekError> {
+pub fn copy_process_string(pid: u32, remote_addr: u64) -> std::result::Result<Vec<u8>, PeekError> {
     const MAX_LEN: usize = 4096; // an arbitrary sanity limit
     const CHUNK: usize = 256;
     let remote_addr = remote_addr as usize;
@@ -92,21 +89,20 @@ pub fn copy_process_string(
 }
 
 /// Copies a path from another process's address space.
-pub fn copy_process_path(
-    pid: u32,
-    remote_addr: u64,
-) -> std::result::Result<PathBuf, PeekError> {
+pub fn copy_process_path(pid: u32, remote_addr: u64) -> std::result::Result<PathBuf, PeekError> {
     let bytes = copy_process_string(pid, remote_addr)?;
     Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
 }
 
 /// Returns the working directory of the process with the given PID.
-pub fn get_process_cwd(pid: u32) -> std::result::Result<PathBuf, PeekError> {
-    let link_path = format!("/proc/{}/cwd", pid);
-    std::fs::read_link(&link_path).map_err(|_| {
-        // The target process does not need fine-grained errors coming from here
-        PeekError::SyscallError(Errno::EINVAL)
-    })
+pub fn get_process_cwd(pid: u32) -> PathBuf {
+    PathBuf::from(format!("/proc/{}/cwd", pid))
+}
+
+/// Returns the canonical, symlink-resolved path for `/proc/<pid>/fd/<fd>`.
+/// This is used to determine the real target path of a file descriptor owned by `pid`.
+pub fn get_process_fd_path(pid: u32, fd: RawFd) -> PathBuf {
+    PathBuf::from(format!("/proc/{}/fd/{}", pid, fd))
 }
 
 /// Sets up a seccomp filter that notifies on the specified syscalls.  Returns
@@ -291,24 +287,6 @@ mod tests {
         match res {
             Err(PeekError::SyscallError(Errno::ENAMETOOLONG)) => {}
             other => panic!("expected ENAMETOOLONG at exact limit, got: {:?}", other),
-        }
-    }
-
-    #[test]
-    fn test_get_process_cwd_self() {
-        let _ = env_logger::builder().is_test(true).try_init();
-        let cwd_from_proc =
-            get_process_cwd(getpid().as_raw() as u32).expect("cwd should be readable for self");
-        let cwd_from_env = std::env::current_dir().expect("current_dir should succeed");
-        assert_eq!(cwd_from_proc, cwd_from_env);
-    }
-
-    #[test]
-    fn test_get_process_cwd_nonexistent() {
-        let _ = env_logger::builder().is_test(true).try_init();
-        match get_process_cwd(999_999) {
-            Err(PeekError::SyscallError(_)) => {}
-            other => panic!("expected recoverable error, got: {:?}", other),
         }
     }
 

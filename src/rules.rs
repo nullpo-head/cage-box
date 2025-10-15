@@ -15,9 +15,14 @@
  **/
 use anyhow::{Result, anyhow, bail};
 use bitflags::bitflags;
-use std::env;
+use nix::NixPath;
+use std::cell::OnceCell;
+use std::ffi::{CStr, CString, OsStr};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
+use std::env;
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +50,57 @@ impl FromStr for Permissions {
     }
 }
 
+/// Represents a path but with an open file descriptor.  This struct is used to
+/// evaluate rules for file paths to prevent TOCTOU issues.
+///
+/// Once it is created, a file descriptor that points to the given path is
+/// internally kept open until dropped. This allows to refer to the same file
+/// even if the same path is later deleted or replaced by a symlink after the
+/// time of check.
+#[derive(Debug)]
+pub struct FdBackedPath {
+    fd: OwnedFd,
+    cpath: OnceCell<CString>,
+}
+
+impl FdBackedPath {
+    pub fn new<P>(path: &P) -> nix::Result<Self>
+    where
+        P: NixPath,
+    {
+        let fd = nix::fcntl::open(
+            path,
+            nix::fcntl::OFlag::O_PATH | nix::fcntl::OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        )?;
+        // SAFETY: We just obtained the fd from nix::fcntl::open
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        Ok(Self {
+            fd,
+            cpath: OnceCell::new(),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        let cpath = self.cpath();
+        let os_str = OsStr::from_bytes(cpath.to_bytes());
+        os_str.as_ref()
+    }
+
+    pub fn cpath(&self) -> &CStr {
+        if self.cpath.get().is_none() {
+            let cstr = CString::new(format!("/proc/self/fd/{}", self.fd.as_raw_fd()))
+                .expect("Cstring conversion failed");
+            let _ = self.cpath.set(cstr);
+        }
+        self.cpath.get().expect("CPath not resolved")
+    }
+
+    pub fn fd(&self) -> BorrowedFd {
+        self.fd.as_fd()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rule {
     Allow(Permissions, std::path::PathBuf),
@@ -56,7 +112,7 @@ pub struct RuleSet {
 }
 
 impl RuleSet {
-    pub fn allows_path(&self, path: &Path, perms: Permissions) -> bool {
+    pub fn allows_path(&self, path: &FdBackedPath, perms: Permissions) -> bool {
         for rule in &self.rules {
             if rule.allows_path(path, perms) {
                 return true;
@@ -178,19 +234,15 @@ impl Rule {
         Ok(rules)
     }
 
-    pub fn allows_path(&self, path: &Path, perms: Permissions) -> bool {
-        if !path.is_absolute() {
-            panic!("[BUG] Path must be absolute: {:?}", path);
-        }
+    pub fn allows_path(&self, path: &FdBackedPath, perms: Permissions) -> bool {
         match self {
             Rule::Allow(rule_perms, rule_path) => {
                 if !rule_perms.contains(perms) {
                     return false;
                 }
-                if let Ok(canon_path) = std::fs::canonicalize(path) {
-                    canon_path.starts_with(rule_path)
-                } else {
-                    false
+                match std::fs::canonicalize(path.path()) {
+                    Ok(real) => real.starts_with(rule_path),
+                    Err(_) => false,
                 }
             }
         }
@@ -413,10 +465,10 @@ mod tests {
         )
         .unwrap();
         let rule = rules.into_iter().next().unwrap();
-
-        assert!(rule.allows_path(&file, Permissions::READ));
-        assert!(rule.allows_path(&file, Permissions::WRITE));
-        assert!(!rule.allows_path(&file, Permissions::EXECUTE));
+        let path = FdBackedPath::new(&file).unwrap();
+        assert!(rule.allows_path(&path, Permissions::READ));
+        assert!(rule.allows_path(&path, Permissions::WRITE));
+        assert!(!rule.allows_path(&path, Permissions::EXECUTE));
     }
 
     #[test]
@@ -441,7 +493,8 @@ mod tests {
 
         // Symlink path should resolve to real path and be allowed
         let path_via_alias = alias.join("sub/file.txt");
-        assert!(rule.allows_path(&path_via_alias, Permissions::READ));
+        let path = FdBackedPath::new(&path_via_alias).unwrap();
+        assert!(rule.allows_path(&path, Permissions::READ));
     }
 
     #[test]
@@ -468,27 +521,10 @@ mod tests {
         let rule = rules.into_iter().next().unwrap();
 
         let path_via_link = link.join("secret.txt");
-        assert!(!rule.allows_path(&path_via_link, Permissions::READ));
+        let path = FdBackedPath::new(&path_via_link).unwrap();
+        assert!(!rule.allows_path(&path, Permissions::READ));
     }
 
-    #[test]
-    fn test_allows_path_nonexistent_returns_false() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
-        let allowed = root.join("allowed");
-        fs::create_dir_all(&allowed).unwrap();
-        let missing = allowed.join("missing.txt");
-
-        let resolver = MockResolver {
-            home: None,
-            bins: vec![],
-            libs: vec![],
-        };
-        let rules =
-            Rule::allow_from_path(Permissions::READ, allowed.to_str().unwrap(), &resolver).unwrap();
-        let rule = rules.into_iter().next().unwrap();
-        assert!(!rule.allows_path(&missing, Permissions::READ));
-    }
 
     #[test]
     fn test_allows_path_file_specific() {
@@ -505,10 +541,11 @@ mod tests {
         let rules =
             Rule::allow_from_path(Permissions::READ, file.to_str().unwrap(), &resolver).unwrap();
         let rule = rules.into_iter().next().unwrap();
-
-        assert!(rule.allows_path(&file, Permissions::READ));
+        let path = FdBackedPath::new(&file).unwrap();
+        assert!(rule.allows_path(&path, Permissions::READ));
         let other = root.join("other.txt");
         fs::write(&other, b"no").unwrap();
-        assert!(!rule.allows_path(&other, Permissions::READ));
+        let path = FdBackedPath::new(&other).unwrap();
+        assert!(!rule.allows_path(&path, Permissions::READ));
     }
 }

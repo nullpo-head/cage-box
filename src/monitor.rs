@@ -17,16 +17,13 @@ use anyhow::{Context, Result};
 use libseccomp::{ScmpNotifReq, ScmpNotifResp, error::SeccompErrno};
 use log::{debug, error};
 use nix::errno::Errno;
-use std::ffi::CString;
-use std::os::{
-    fd::{AsFd, AsRawFd, OwnedFd, RawFd},
-    unix::ffi::OsStringExt,
-};
-use std::path::PathBuf;
+use nix::sys::stat::{FchmodatFlags, Mode};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 
-use crate::rules::{Permissions, RuleSet};
+use crate::rules::{FdBackedPath, Permissions, RuleSet};
 use crate::seccomp::{
-    self, PeekError, copy_process_path, get_process_cwd, monitor_seccomp_notifications,
+    self, PeekError, copy_process_path, get_process_cwd, get_process_fd_path,
+    monitor_seccomp_notifications,
 };
 
 /// Enumeration of syscalls we should monitor, which are not covered by
@@ -103,12 +100,9 @@ impl From<anyhow::Error> for SyscallError {
     }
 }
 
-/// Helper to convert a syscall return value to Result
-fn syscall(ret: i32) -> std::result::Result<(), SyscallError> {
-    if ret == 0 {
-        Ok(())
-    } else {
-        Err(SyscallError::Errno(Errno::from_raw(-ret)))
+impl From<nix::Error> for SyscallError {
+    fn from(e: nix::Error) -> Self {
+        SyscallError::Errno(e)
     }
 }
 
@@ -116,27 +110,21 @@ fn resolve_path_at(
     pid: u32,
     dirfd: u64,
     pathname_ptr: u64,
-) -> std::result::Result<PathBuf, SyscallError> {
+) -> std::result::Result<FdBackedPath, SyscallError> {
     let path_buf = copy_process_path(pid, pathname_ptr)
         .with_context(|| "[monitor] Failed to read path string from the target")?;
     if path_buf.is_absolute() {
-        return Ok(path_buf);
+        return Ok(FdBackedPath::new(&path_buf)?);
     }
     let dir_path = if dirfd as i32 == libc::AT_FDCWD {
-        get_process_cwd(pid).with_context(|| "[monitor] Failed to get process cwd")?
+        get_process_cwd(pid)
     } else {
-        unimplemented!()
+        get_process_fd_path(pid, dirfd as RawFd)
     };
     if !dir_path.is_dir() {
         return Err(SyscallError::Errno(Errno::ENOTDIR));
     }
-    Ok(dir_path.join(path_buf))
-}
-
-fn to_cstr(p: PathBuf) -> std::result::Result<CString, SyscallError> {
-    let os_str = p.into_os_string();
-    let bytes = os_str.into_vec();
-    CString::new(bytes).map_err(|_| SyscallError::Errno(Errno::EINVAL))
+    Ok(FdBackedPath::new(&dir_path.join(path_buf))?)
 }
 
 fn handle_path_syscall(
@@ -145,16 +133,35 @@ fn handle_path_syscall(
 ) -> std::result::Result<(), SyscallError> {
     match req.data.syscall.as_raw_syscall() as i64 {
         libc::SYS_chmod => {
-            let path_buf = resolve_path_at(req.pid, libc::AT_FDCWD as u64, req.data.args[0])?;
-
-            if !ruleset.allows_path(&path_buf, Permissions::WRITE) {
+            let path = resolve_path_at(req.pid, libc::AT_FDCWD as u64, req.data.args[0])?;
+            if !ruleset.allows_path(&path, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
-            let cstr = to_cstr(path_buf)?;
             let mode = req.data.args[1] as libc::mode_t;
-            // SAFETY: cstr is a valid C string
-            return syscall(unsafe { libc::chmod(cstr.as_ptr(), mode) });
+            return Ok(nix::sys::stat::fchmod(
+                path.fd().as_raw_fd(),
+                Mode::from_bits(mode).ok_or(SyscallError::Errno(Errno::EINVAL))?,
+            )?);
+        }
+        libc::SYS_fchmodat => {
+            let dirfd = req.data.args[0];
+            let path = resolve_path_at(req.pid, dirfd, req.data.args[1])?;
+            if !ruleset.allows_path(&path, Permissions::WRITE) {
+                return Err(SyscallError::Errno(Errno::EPERM));
+            }
+            let mode = req.data.args[2] as libc::mode_t;
+            let flags = req.data.args[3];
+            if flags != 0 {
+                // TODO: Support AT_SYMLNK_NOFOLLOW
+                return Err(SyscallError::Errno(Errno::ENOSYS));
+            }
+            return Ok(nix::sys::stat::fchmodat(
+                Some(dirfd as RawFd),
+                path.cpath(),
+                Mode::from_bits(mode).ok_or(SyscallError::Errno(Errno::EINVAL))?,
+                FchmodatFlags::FollowSymlink,
+            )?);
         }
         _ => {
             return Err(SyscallError::Errno(Errno::EPERM));

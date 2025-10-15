@@ -142,3 +142,41 @@ fn integration_deny_chmod_blocks() {
         );
     });
 }
+
+// integration test to execute `chmod` command and confirm it's allowed when the path is permitted
+#[test]
+fn integration_allow_chmod_succeeds() {
+    run_with_timeout(Duration::from_secs(3), || {
+        let bin = bin_path();
+
+        let dir = tempdir().expect("create tempdir");
+        let file_path = dir.path().join("secret.txt");
+        let mut f = File::create(&file_path).expect("create file");
+        write!(f, "hello-from-cage-box").expect("write file");
+
+        // Allow write on the target file path, and allow system bins/libs
+        let allow_spec = format!("{}@w", file_path.to_str().unwrap());
+        let out = Command::new(&bin)
+            .args(&[
+                "--allow-path",
+                "%system_bins@rx",
+                "--allow-path",
+                "%system_libs@r",
+                "--allow-path",
+                &allow_spec,
+                "--",
+                "/bin/chmod",
+                "0600",
+                file_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("failed to run cage-box");
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "expected chmod success, got stderr: {}",
+            stderr
+        );
+    });
+}
