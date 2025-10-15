@@ -30,7 +30,6 @@ use crate::seccomp::{
 /// Landlock. This list is not exhaustive yet.
 static SYSCALL_TO_MONITOR: &[i32] = &[
     libc::SYS_chmod as i32,
-    libc::SYS_fchmod as i32,
     libc::SYS_fchmodat as i32,
 ];
 
