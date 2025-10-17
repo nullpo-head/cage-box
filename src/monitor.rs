@@ -138,9 +138,11 @@ fn handle_path_syscall(
             }
 
             let mode = req.data.args[1] as libc::mode_t;
-            return Ok(nix::sys::stat::fchmod(
-                path.fd().as_raw_fd(),
+            return Ok(nix::sys::stat::fchmodat(
+                None,
+                path.cpath(),
                 Mode::from_bits(mode).ok_or(SyscallError::Errno(Errno::EINVAL))?,
+                FchmodatFlags::FollowSymlink,
             )?);
         }
         libc::SYS_fchmodat => {
@@ -164,6 +166,168 @@ fn handle_path_syscall(
         }
         _ => {
             return Err(SyscallError::Errno(Errno::EPERM));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules::Rule;
+    use libseccomp::{ScmpArch, ScmpNotifData, ScmpSyscall};
+    use nix::errno::Errno;
+    use std::ffi::CString;
+    use std::fs::{self, File};
+    use std::mem::MaybeUninit;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use tempfile::{tempdir, NamedTempFile};
+
+    fn allow_ruleset(paths: Vec<&Path>, perms: Permissions) -> RuleSet {
+        let rules = paths
+            .into_iter()
+            .map(|path| Rule::Allow(perms, fs::canonicalize(path).unwrap()))
+            .collect();
+        RuleSet { rules }
+    }
+
+    fn build_notif_req(syscall_nr: i32, args: [u64; 6]) -> ScmpNotifReq {
+        unsafe {
+            let mut req = MaybeUninit::<ScmpNotifReq>::uninit();
+            let req_ptr = req.as_mut_ptr();
+            (*req_ptr).id = 1;
+            (*req_ptr).pid = libc::getpid() as u32;
+            (*req_ptr).flags = 0;
+
+            let mut data = MaybeUninit::<ScmpNotifData>::uninit();
+            let data_ptr = data.as_mut_ptr();
+            (*data_ptr).syscall = ScmpSyscall::from_raw_syscall(syscall_nr);
+            (*data_ptr).arch = ScmpArch::native();
+            (*data_ptr).instr_pointer = 0;
+            (*data_ptr).args = args;
+
+            (*req_ptr).data = data.assume_init();
+            req.assume_init()
+        }
+    }
+
+    #[test]
+    fn chmod_allowed_path_updates_mode() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
+        let new_mode = 0o640;
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let mut args = [0u64; 6];
+        args[0] = path_cstr.as_ptr() as u64;
+        args[1] = new_mode as u64;
+
+        let req = build_notif_req(libc::SYS_chmod as i32, args);
+        match handle_path_syscall(req, &ruleset) {
+            Ok(()) => {
+                let metadata = fs::metadata(&path).unwrap();
+                assert_eq!(metadata.permissions().mode() & 0o777, new_mode);
+            }
+            Err(SyscallError::Errno(e)) => {
+                panic!("unexpected errno: {}", e);
+            }
+            other => panic!("unexpected result: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn chmod_denied_path_returns_eperm() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let mut args = [0u64; 6];
+        args[0] = path_cstr.as_ptr() as u64;
+        args[1] = 0o640;
+
+        let req = build_notif_req(libc::SYS_chmod as i32, args);
+        match handle_path_syscall(req, &RuleSet::default()) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn fchmodat_relative_path_updates_mode() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("file");
+        File::create(&file_path).unwrap();
+        fs::set_permissions(&file_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let ruleset = allow_ruleset(vec![file_path.as_path()], Permissions::WRITE);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let new_mode = 0o660;
+        let rel_cstr = CString::new("file").unwrap();
+
+        let mut args = [0u64; 6];
+        args[0] = dirfd as u64;
+        args[1] = rel_cstr.as_ptr() as u64;
+        args[2] = new_mode as u64;
+        args[3] = 0;
+
+        let req = build_notif_req(libc::SYS_fchmodat as i32, args);
+        handle_path_syscall(req, &ruleset).unwrap();
+
+        let metadata = fs::metadata(&file_path).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, new_mode);
+    }
+
+    #[test]
+    fn fchmodat_absolute_path_updates_mode() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("abs-file");
+        File::create(&file_path).unwrap();
+        fs::set_permissions(&file_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let ruleset = allow_ruleset(vec![file_path.as_path()], Permissions::WRITE);
+        let new_mode = 0o640;
+        let abs_cstr = CString::new(file_path.as_os_str().as_bytes()).unwrap();
+
+        let mut args = [0u64; 6];
+        args[0] = libc::AT_FDCWD as i64 as u64;
+        args[1] = abs_cstr.as_ptr() as u64;
+        args[2] = new_mode as u64;
+        args[3] = 0;
+
+        let req = build_notif_req(libc::SYS_fchmodat as i32, args);
+        handle_path_syscall(req, &ruleset).unwrap();
+
+        let metadata = fs::metadata(&file_path).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, new_mode);
+    }
+
+    #[test]
+    fn fchmodat_non_zero_flags_returns_enosys() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("file");
+        File::create(&file_path).unwrap();
+
+        let ruleset = allow_ruleset(vec![file_path.as_path()], Permissions::WRITE);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let rel_cstr = CString::new("file").unwrap();
+
+        let mut args = [0u64; 6];
+        args[0] = dirfd as u64;
+        args[1] = rel_cstr.as_ptr() as u64;
+        args[2] = 0o640;
+        args[3] = libc::AT_SYMLINK_NOFOLLOW as u64;
+
+        let req = build_notif_req(libc::SYS_fchmodat as i32, args);
+        match handle_path_syscall(req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::ENOSYS),
+            other => panic!("expected ENOSYS, got {:?}", other),
         }
     }
 }

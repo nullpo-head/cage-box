@@ -18,7 +18,7 @@ use bitflags::bitflags;
 use nix::NixPath;
 use std::cell::OnceCell;
 use std::ffi::{CStr, CString, OsStr};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
@@ -94,10 +94,6 @@ impl FdBackedPath {
             let _ = self.cpath.set(cstr);
         }
         self.cpath.get().expect("CPath not resolved")
-    }
-
-    pub fn fd(&self) -> BorrowedFd {
-        self.fd.as_fd()
     }
 }
 
