@@ -126,18 +126,36 @@ fn resolve_path_at(
     Ok(FdBackedPath::new(&dir_path.join(path_buf))?)
 }
 
-fn handle_path_syscall(
-    req: ScmpNotifReq,
+trait SeccompContext {
+    fn nr(&self) -> u32;
+    fn arg(&self, index: usize) -> u64;
+    fn pid(&self) -> u32;
+}
+
+impl SeccompContext for ScmpNotifReq {
+    fn nr(&self) -> u32 {
+        self.data.syscall.as_raw_syscall() as u32
+    }
+    fn arg(&self, index: usize) -> u64 {
+        self.data.args[index]
+    }
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+}
+
+fn handle_path_syscall<C: SeccompContext>(
+    req: C,
     ruleset: &RuleSet,
 ) -> std::result::Result<(), SyscallError> {
-    match req.data.syscall.as_raw_syscall() as i64 {
+    match req.nr() as i64 {
         libc::SYS_chmod => {
-            let path = resolve_path_at(req.pid, libc::AT_FDCWD as u64, req.data.args[0])?;
+            let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
             if !ruleset.allows_path(&path, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
-            let mode = req.data.args[1] as libc::mode_t;
+            let mode = req.arg(1) as libc::mode_t;
             return Ok(nix::sys::stat::fchmodat(
                 None,
                 path.cpath(),
@@ -146,13 +164,13 @@ fn handle_path_syscall(
             )?);
         }
         libc::SYS_fchmodat => {
-            let dirfd = req.data.args[0];
-            let path = resolve_path_at(req.pid, dirfd, req.data.args[1])?;
+            let dirfd = req.arg(0);
+            let path = resolve_path_at(req.pid(), dirfd, req.arg(1))?;
             if !ruleset.allows_path(&path, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
-            let mode = req.data.args[2] as libc::mode_t;
-            let flags = req.data.args[3];
+            let mode = req.arg(2) as libc::mode_t;
+            let flags = req.arg(3);
             if flags != 0 {
                 // TODO: Support AT_SYMLNK_NOFOLLOW
                 return Err(SyscallError::Errno(Errno::ENOSYS));
