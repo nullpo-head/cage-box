@@ -225,6 +225,7 @@ mod tests {
         pid: u32,
         args: [u64; 6],
         syscall_nr: i32,
+        validate_ok: bool,
     }
 
     impl FakeSeccompReq {
@@ -233,11 +234,17 @@ mod tests {
                 pid: nix::unistd::getpid().as_raw() as u32,
                 syscall_nr,
                 args: [0u64; 6],
+                validate_ok: true,
             }
         }
 
         fn set_arg<T: Into<u64>>(&mut self, index: usize, value: T) -> &mut Self {
             self.args[index] = value.into();
+            self
+        }
+
+        fn deny_validation(&mut self) -> &mut Self {
+            self.validate_ok = false;
             self
         }
     }
@@ -253,7 +260,11 @@ mod tests {
             self.pid
         }
         fn validate(&self) -> std::result::Result<(), SyscallError> {
-            Ok(())
+            if self.validate_ok {
+                Ok(())
+            } else {
+                Err(SyscallError::Errno(Errno::EPERM))
+            }
         }
     }
 
@@ -300,6 +311,24 @@ mod tests {
         req.set_arg(0, path_cstr.as_ptr() as u64)
             .set_arg(1, 0o640 as u64);
         match handle_path_syscall(req, &RuleSet::default()) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn chmod_invalid_notification_returns_eperm() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
+
+        let mut req = FakeSeccompReq::new(libc::SYS_chmod as i32);
+        req.set_arg(0, path_cstr.as_ptr() as u64)
+            .set_arg(1, 0o640 as u64)
+            .deny_validation();
+        match handle_path_syscall(req, &ruleset) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
@@ -370,6 +399,27 @@ mod tests {
         match handle_path_syscall(req, &ruleset) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::ENOSYS),
             other => panic!("expected ENOSYS, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn fchmodat_invalid_notification_returns_eperm() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
+
+        let mut req = FakeSeccompReq::new(libc::SYS_fchmodat as i32);
+        req.set_arg(0, libc::AT_FDCWD as u64)
+            .set_arg(1, path_cstr.as_ptr() as u64)
+            .set_arg(2, 0o640 as u64)
+            .set_arg(3, 0u64)
+            .deny_validation();
+
+        match handle_path_syscall(req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
         }
     }
 }
