@@ -14,11 +14,12 @@
  * limitations under the License.
  **/
 use anyhow::{Context, Result};
+use libseccomp::notify_id_valid;
 use libseccomp::{ScmpNotifReq, ScmpNotifResp, error::SeccompErrno};
 use log::{debug, error};
 use nix::errno::Errno;
 use nix::sys::stat::{FchmodatFlags, Mode};
-use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
 use crate::rules::{FdBackedPath, Permissions, RuleSet};
 use crate::seccomp::{
@@ -28,10 +29,7 @@ use crate::seccomp::{
 
 /// Enumeration of syscalls we should monitor, which are not covered by
 /// Landlock. This list is not exhaustive yet.
-static SYSCALL_TO_MONITOR: &[i32] = &[
-    libc::SYS_chmod as i32,
-    libc::SYS_fchmodat as i32,
-];
+static SYSCALL_TO_MONITOR: &[i32] = &[libc::SYS_chmod as i32, libc::SYS_fchmodat as i32];
 
 /// Sets up the seccomp notification filter and returns the notification file
 /// descriptor of the installed filter.
@@ -46,8 +44,12 @@ pub fn setup_seccomp_filter() -> Result<RawFd> {
 pub fn start_monitoring(notif_fd: OwnedFd, ruleset: RuleSet) {
     let _ = std::thread::spawn(move || {
         monitor_seccomp_notifications(notif_fd.as_fd(), |req| {
+            let req = ScmpNotifReqContext {
+                req,
+                notif_fd: notif_fd.as_fd(),
+            };
             debug!("Received seccomp notification: {:?}", req);
-            let result = match handle_path_syscall(req, &ruleset) {
+            let result = match handle_path_syscall(&req, &ruleset) {
                 Ok(()) => 0,
                 Err(SyscallError::Errno(errno)) => errno as i32,
                 Err(SyscallError::Unexpected(e)) => {
@@ -55,7 +57,7 @@ pub fn start_monitoring(notif_fd: OwnedFd, ruleset: RuleSet) {
                     Errno::EINVAL as i32
                 }
             };
-            let resp = ScmpNotifResp::new(req.id, 0, -result, 0);
+            let resp = ScmpNotifResp::new(req.req.id, 0, -result, 0);
             match resp.respond(notif_fd.as_raw_fd()) {
                 Err(e) if e.errno() == Some(SeccompErrno::EINVAL) => {
                     error!(
@@ -130,17 +132,29 @@ trait SeccompContext {
     fn nr(&self) -> u32;
     fn arg(&self, index: usize) -> u64;
     fn pid(&self) -> u32;
+    fn validate(&self) -> std::result::Result<(), SyscallError>;
 }
 
-impl SeccompContext for ScmpNotifReq {
+#[derive(Debug)]
+struct ScmpNotifReqContext<'fd> {
+    req: ScmpNotifReq,
+    notif_fd: BorrowedFd<'fd>,
+}
+
+impl<'fd> SeccompContext for &ScmpNotifReqContext<'fd> {
     fn nr(&self) -> u32 {
-        self.data.syscall.as_raw_syscall() as u32
+        self.req.data.syscall.as_raw_syscall() as u32
     }
     fn arg(&self, index: usize) -> u64 {
-        self.data.args[index]
+        self.req.data.args[index]
     }
     fn pid(&self) -> u32 {
-        self.pid
+        self.req.pid
+    }
+    fn validate(&self) -> std::result::Result<(), SyscallError> {
+        notify_id_valid(self.notif_fd.as_raw_fd(), self.req.id).map_err(|e| {
+            SyscallError::Errno(e.sysrawrc().map_or(Errno::EINVAL, |rc| Errno::from_raw(rc)))
+        })
     }
 }
 
@@ -154,6 +168,8 @@ fn handle_path_syscall<C: SeccompContext>(
             if !ruleset.allows_path(&path, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
+
+            req.validate()?;
 
             let mode = req.arg(1) as libc::mode_t;
             return Ok(nix::sys::stat::fchmodat(
@@ -169,6 +185,9 @@ fn handle_path_syscall<C: SeccompContext>(
             if !ruleset.allows_path(&path, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
+
+            req.validate()?;
+
             let mode = req.arg(2) as libc::mode_t;
             let flags = req.arg(3);
             if flags != 0 {
@@ -199,7 +218,7 @@ mod tests {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
-    use tempfile::{tempdir, NamedTempFile};
+    use tempfile::{NamedTempFile, tempdir};
 
     #[derive(Debug)]
     struct FakeSeccompReq {
@@ -233,6 +252,9 @@ mod tests {
         fn pid(&self) -> u32 {
             self.pid
         }
+        fn validate(&self) -> std::result::Result<(), SyscallError> {
+            Ok(())
+        }
     }
 
     fn allow_ruleset(paths: Vec<&Path>, perms: Permissions) -> RuleSet {
@@ -254,7 +276,8 @@ mod tests {
         let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
 
         let mut req = FakeSeccompReq::new(libc::SYS_chmod as i32);
-        req.set_arg(0, path_cstr.as_ptr() as u64).set_arg(1, new_mode as u64);
+        req.set_arg(0, path_cstr.as_ptr() as u64)
+            .set_arg(1, new_mode as u64);
         match handle_path_syscall(req, &ruleset) {
             Ok(()) => {
                 let metadata = fs::metadata(&path).unwrap();
@@ -274,7 +297,8 @@ mod tests {
         let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
 
         let mut req = FakeSeccompReq::new(libc::SYS_chmod as i32);
-        req.set_arg(0, path_cstr.as_ptr() as u64).set_arg(1, 0o640 as u64);
+        req.set_arg(0, path_cstr.as_ptr() as u64)
+            .set_arg(1, 0o640 as u64);
         match handle_path_syscall(req, &RuleSet::default()) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
