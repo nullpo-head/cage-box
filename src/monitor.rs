@@ -192,16 +192,48 @@ fn handle_path_syscall<C: SeccompContext>(
 mod tests {
     use super::*;
     use crate::rules::Rule;
-    use libseccomp::{ScmpArch, ScmpNotifData, ScmpSyscall};
     use nix::errno::Errno;
     use std::ffi::CString;
     use std::fs::{self, File};
-    use std::mem::MaybeUninit;
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use tempfile::{tempdir, NamedTempFile};
+
+    #[derive(Debug)]
+    struct FakeSeccompReq {
+        pid: u32,
+        args: [u64; 6],
+        syscall_nr: i32,
+    }
+
+    impl FakeSeccompReq {
+        fn new(syscall_nr: i32) -> Self {
+            Self {
+                pid: nix::unistd::getpid().as_raw() as u32,
+                syscall_nr,
+                args: [0u64; 6],
+            }
+        }
+
+        fn set_arg<T: Into<u64>>(&mut self, index: usize, value: T) -> &mut Self {
+            self.args[index] = value.into();
+            self
+        }
+    }
+
+    impl SeccompContext for FakeSeccompReq {
+        fn nr(&self) -> u32 {
+            self.syscall_nr as u32
+        }
+        fn arg(&self, index: usize) -> u64 {
+            self.args[index]
+        }
+        fn pid(&self) -> u32 {
+            self.pid
+        }
+    }
 
     fn allow_ruleset(paths: Vec<&Path>, perms: Permissions) -> RuleSet {
         let rules = paths
@@ -209,26 +241,6 @@ mod tests {
             .map(|path| Rule::Allow(perms, fs::canonicalize(path).unwrap()))
             .collect();
         RuleSet { rules }
-    }
-
-    fn build_notif_req(syscall_nr: i32, args: [u64; 6]) -> ScmpNotifReq {
-        unsafe {
-            let mut req = MaybeUninit::<ScmpNotifReq>::uninit();
-            let req_ptr = req.as_mut_ptr();
-            (*req_ptr).id = 1;
-            (*req_ptr).pid = libc::getpid() as u32;
-            (*req_ptr).flags = 0;
-
-            let mut data = MaybeUninit::<ScmpNotifData>::uninit();
-            let data_ptr = data.as_mut_ptr();
-            (*data_ptr).syscall = ScmpSyscall::from_raw_syscall(syscall_nr);
-            (*data_ptr).arch = ScmpArch::native();
-            (*data_ptr).instr_pointer = 0;
-            (*data_ptr).args = args;
-
-            (*req_ptr).data = data.assume_init();
-            req.assume_init()
-        }
     }
 
     #[test]
@@ -241,11 +253,8 @@ mod tests {
         let new_mode = 0o640;
         let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
 
-        let mut args = [0u64; 6];
-        args[0] = path_cstr.as_ptr() as u64;
-        args[1] = new_mode as u64;
-
-        let req = build_notif_req(libc::SYS_chmod as i32, args);
+        let mut req = FakeSeccompReq::new(libc::SYS_chmod as i32);
+        req.set_arg(0, path_cstr.as_ptr() as u64).set_arg(1, new_mode as u64);
         match handle_path_syscall(req, &ruleset) {
             Ok(()) => {
                 let metadata = fs::metadata(&path).unwrap();
@@ -264,11 +273,8 @@ mod tests {
         let path = tmp.path().to_path_buf();
         let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
 
-        let mut args = [0u64; 6];
-        args[0] = path_cstr.as_ptr() as u64;
-        args[1] = 0o640;
-
-        let req = build_notif_req(libc::SYS_chmod as i32, args);
+        let mut req = FakeSeccompReq::new(libc::SYS_chmod as i32);
+        req.set_arg(0, path_cstr.as_ptr() as u64).set_arg(1, 0o640 as u64);
         match handle_path_syscall(req, &RuleSet::default()) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
@@ -288,13 +294,11 @@ mod tests {
         let new_mode = 0o660;
         let rel_cstr = CString::new("file").unwrap();
 
-        let mut args = [0u64; 6];
-        args[0] = dirfd as u64;
-        args[1] = rel_cstr.as_ptr() as u64;
-        args[2] = new_mode as u64;
-        args[3] = 0;
-
-        let req = build_notif_req(libc::SYS_fchmodat as i32, args);
+        let mut req = FakeSeccompReq::new(libc::SYS_fchmodat as i32);
+        req.set_arg(0, dirfd as u64)
+            .set_arg(1, rel_cstr.as_ptr() as u64)
+            .set_arg(2, new_mode as u64)
+            .set_arg(3, 0u64);
         handle_path_syscall(req, &ruleset).unwrap();
 
         let metadata = fs::metadata(&file_path).unwrap();
@@ -312,13 +316,11 @@ mod tests {
         let new_mode = 0o640;
         let abs_cstr = CString::new(file_path.as_os_str().as_bytes()).unwrap();
 
-        let mut args = [0u64; 6];
-        args[0] = libc::AT_FDCWD as i64 as u64;
-        args[1] = abs_cstr.as_ptr() as u64;
-        args[2] = new_mode as u64;
-        args[3] = 0;
-
-        let req = build_notif_req(libc::SYS_fchmodat as i32, args);
+        let mut req = FakeSeccompReq::new(libc::SYS_fchmodat as i32);
+        req.set_arg(0, libc::AT_FDCWD as u64)
+            .set_arg(1, abs_cstr.as_ptr() as u64)
+            .set_arg(2, new_mode as u64)
+            .set_arg(3, 0u64);
         handle_path_syscall(req, &ruleset).unwrap();
 
         let metadata = fs::metadata(&file_path).unwrap();
@@ -336,13 +338,11 @@ mod tests {
         let dirfd = dir_file.as_raw_fd();
         let rel_cstr = CString::new("file").unwrap();
 
-        let mut args = [0u64; 6];
-        args[0] = dirfd as u64;
-        args[1] = rel_cstr.as_ptr() as u64;
-        args[2] = 0o640;
-        args[3] = libc::AT_SYMLINK_NOFOLLOW as u64;
-
-        let req = build_notif_req(libc::SYS_fchmodat as i32, args);
+        let mut req = FakeSeccompReq::new(libc::SYS_fchmodat as i32);
+        req.set_arg(0, dirfd as u64)
+            .set_arg(1, rel_cstr.as_ptr() as u64)
+            .set_arg(2, 0o640u64)
+            .set_arg(3, libc::AT_SYMLINK_NOFOLLOW as u64);
         match handle_path_syscall(req, &ruleset) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::ENOSYS),
             other => panic!("expected ENOSYS, got {:?}", other),
