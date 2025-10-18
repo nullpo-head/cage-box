@@ -82,6 +82,8 @@ enum SyscallError {
     Unexpected(anyhow::Error),
 }
 
+type SysResult<T> = std::result::Result<T, SyscallError>;
+
 impl From<PeekError> for SyscallError {
     fn from(e: PeekError) -> Self {
         match e {
@@ -107,11 +109,7 @@ impl From<nix::Error> for SyscallError {
     }
 }
 
-fn resolve_path_at(
-    pid: u32,
-    dirfd: u64,
-    pathname_ptr: u64,
-) -> std::result::Result<FdBackedPath, SyscallError> {
+fn resolve_path_at(pid: u32, dirfd: u64, pathname_ptr: u64) -> SysResult<FdBackedPath> {
     let path_buf = copy_process_path(pid, pathname_ptr)
         .with_context(|| "[monitor] Failed to read path string from the target")?;
     if path_buf.is_absolute() {
@@ -132,7 +130,7 @@ trait SeccompContext {
     fn nr(&self) -> u32;
     fn arg(&self, index: usize) -> u64;
     fn pid(&self) -> u32;
-    fn validate(&self) -> std::result::Result<(), SyscallError>;
+    fn validate(&self) -> SysResult<()>;
 }
 
 #[derive(Debug)]
@@ -151,17 +149,14 @@ impl<'fd> SeccompContext for &ScmpNotifReqContext<'fd> {
     fn pid(&self) -> u32 {
         self.req.pid
     }
-    fn validate(&self) -> std::result::Result<(), SyscallError> {
+    fn validate(&self) -> SysResult<()> {
         notify_id_valid(self.notif_fd.as_raw_fd(), self.req.id).map_err(|e| {
             SyscallError::Errno(e.sysrawrc().map_or(Errno::EINVAL, |rc| Errno::from_raw(rc)))
         })
     }
 }
 
-fn handle_path_syscall<C: SeccompContext>(
-    req: C,
-    ruleset: &RuleSet,
-) -> std::result::Result<(), SyscallError> {
+fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResult<()> {
     match req.nr() as i64 {
         libc::SYS_chmod => {
             let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
@@ -259,7 +254,7 @@ mod tests {
         fn pid(&self) -> u32 {
             self.pid
         }
-        fn validate(&self) -> std::result::Result<(), SyscallError> {
+        fn validate(&self) -> SysResult<()> {
             if self.validate_ok {
                 Ok(())
             } else {
