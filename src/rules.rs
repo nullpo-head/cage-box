@@ -17,12 +17,12 @@ use anyhow::{Result, anyhow, bail};
 use bitflags::bitflags;
 use nix::NixPath;
 use std::cell::OnceCell;
+use std::env;
 use std::ffi::{CStr, CString, OsStr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
-use std::env;
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -520,7 +520,6 @@ mod tests {
         let path = FdBackedPath::new(&path_via_link).unwrap();
         assert!(!rule.allows_path(&path, Permissions::READ));
     }
-
 
     #[test]
     fn test_allows_path_file_specific() {
