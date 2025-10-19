@@ -186,8 +186,8 @@ fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResul
             let mode = req.arg(2) as libc::mode_t;
             let flags = req.arg(3);
             if flags != 0 {
-                // TODO: Support AT_SYMLNK_NOFOLLOW
-                return Err(SyscallError::Errno(Errno::ENOSYS));
+                // The kernel fchmodtat does not support any flags other than 0
+                return Err(SyscallError::Errno(Errno::EOPNOTSUPP));
             }
             return Ok(nix::sys::stat::fchmodat(
                 Some(dirfd as RawFd),
@@ -392,7 +392,7 @@ mod tests {
             .set_arg(2, 0o640u64)
             .set_arg(3, libc::AT_SYMLINK_NOFOLLOW as u64);
         match handle_path_syscall(req, &ruleset) {
-            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::ENOSYS),
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EOPNOTSUPP),
             other => panic!("expected ENOSYS, got {:?}", other),
         }
     }
