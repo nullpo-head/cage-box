@@ -15,11 +15,12 @@
  **/
 use anyhow::{Result, anyhow, bail};
 use bitflags::bitflags;
+use log::debug;
 use nix::NixPath;
 use std::cell::OnceCell;
 use std::env;
 use std::ffi::{CStr, CString, OsStr};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
@@ -63,17 +64,25 @@ pub struct FdBackedPath {
     cpath: OnceCell<CString>,
 }
 
+bitflags! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct FdBackedPathFlags: u32 {
+        const NONE = 0;
+        const SYMLINKS_NO_FOLLOW = 1 << 0;
+    }
+}
+
 impl FdBackedPath {
-    pub fn new<P>(path: &P) -> nix::Result<Self>
+    pub fn open<P>(path: &P, flags: FdBackedPathFlags) -> nix::Result<Self>
     where
         P: NixPath,
     {
-        let fd = nix::fcntl::open(
-            path,
-            nix::fcntl::OFlag::O_PATH | nix::fcntl::OFlag::O_CLOEXEC,
-            nix::sys::stat::Mode::empty(),
-        )?;
-        // SAFETY: We just obtained the fd from nix::fcntl::open
+        let mut oflags = nix::fcntl::OFlag::O_PATH | nix::fcntl::OFlag::O_CLOEXEC;
+        if flags.contains(FdBackedPathFlags::SYMLINKS_NO_FOLLOW) {
+            oflags |= nix::fcntl::OFlag::O_NOFOLLOW;
+        };
+        let fd = nix::fcntl::open(path, oflags, nix::sys::stat::Mode::empty())?;
+        // SAFETY: We just obtained the fd from nix::fcntl::openat
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         Ok(Self {
             fd,
@@ -94,6 +103,10 @@ impl FdBackedPath {
             let _ = self.cpath.set(cstr);
         }
         self.cpath.get().expect("CPath not resolved")
+    }
+
+    pub fn fd(&self) -> BorrowedFd {
+        self.fd.as_fd()
     }
 }
 
@@ -233,10 +246,17 @@ impl Rule {
     pub fn allows_path(&self, path: &FdBackedPath, perms: Permissions) -> bool {
         match self {
             Rule::Allow(rule_perms, rule_path) => {
+                debug!(
+                    "Checking rule {:?} against path {:?}",
+                    self,
+                    std::fs::read_link(path.path())
+                );
                 if !rule_perms.contains(perms) {
                     return false;
                 }
-                match std::fs::canonicalize(path.path()) {
+                // The kernel make fd/X point to the actual file unless we used O_NOFOLLOW
+                // when opening the fd. So we can just read the link once.
+                match std::fs::read_link(path.path()) {
                     Ok(real) => real.starts_with(rule_path),
                     Err(_) => false,
                 }
@@ -461,7 +481,7 @@ mod tests {
         )
         .unwrap();
         let rule = rules.into_iter().next().unwrap();
-        let path = FdBackedPath::new(&file).unwrap();
+        let path = FdBackedPath::open(&file, FdBackedPathFlags::NONE).unwrap();
         assert!(rule.allows_path(&path, Permissions::READ));
         assert!(rule.allows_path(&path, Permissions::WRITE));
         assert!(!rule.allows_path(&path, Permissions::EXECUTE));
@@ -489,7 +509,7 @@ mod tests {
 
         // Symlink path should resolve to real path and be allowed
         let path_via_alias = alias.join("sub/file.txt");
-        let path = FdBackedPath::new(&path_via_alias).unwrap();
+        let path = FdBackedPath::open(&path_via_alias, FdBackedPathFlags::NONE).unwrap();
         assert!(rule.allows_path(&path, Permissions::READ));
     }
 
@@ -517,7 +537,7 @@ mod tests {
         let rule = rules.into_iter().next().unwrap();
 
         let path_via_link = link.join("secret.txt");
-        let path = FdBackedPath::new(&path_via_link).unwrap();
+        let path = FdBackedPath::open(&path_via_link, FdBackedPathFlags::NONE).unwrap();
         assert!(!rule.allows_path(&path, Permissions::READ));
     }
 
@@ -536,11 +556,11 @@ mod tests {
         let rules =
             Rule::allow_from_path(Permissions::READ, file.to_str().unwrap(), &resolver).unwrap();
         let rule = rules.into_iter().next().unwrap();
-        let path = FdBackedPath::new(&file).unwrap();
+        let path = FdBackedPath::open(&file, FdBackedPathFlags::NONE).unwrap();
         assert!(rule.allows_path(&path, Permissions::READ));
         let other = root.join("other.txt");
         fs::write(&other, b"no").unwrap();
-        let path = FdBackedPath::new(&other).unwrap();
+        let path = FdBackedPath::open(&other, FdBackedPathFlags::NONE).unwrap();
         assert!(!rule.allows_path(&path, Permissions::READ));
     }
 }

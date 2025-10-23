@@ -14,14 +14,16 @@
  * limitations under the License.
  **/
 use anyhow::{Context, Result};
+use libc::{c_int, c_long};
 use libseccomp::notify_id_valid;
 use libseccomp::{ScmpNotifReq, ScmpNotifResp, error::SeccompErrno};
 use log::{debug, error};
+use nix::NixPath;
 use nix::errno::Errno;
 use nix::sys::stat::{FchmodatFlags, Mode};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
-use crate::rules::{FdBackedPath, Permissions, RuleSet};
+use crate::rules::{FdBackedPath, FdBackedPathFlags, Permissions, RuleSet};
 use crate::seccomp::{
     self, PeekError, copy_process_path, get_process_cwd, get_process_fd_path,
     monitor_seccomp_notifications,
@@ -29,7 +31,11 @@ use crate::seccomp::{
 
 /// Enumeration of syscalls we should monitor, which are not covered by
 /// Landlock. This list is not exhaustive yet.
-static SYSCALL_TO_MONITOR: &[i32] = &[libc::SYS_chmod as i32, libc::SYS_fchmodat as i32];
+static SYSCALL_TO_MONITOR: &[i32] = &[
+    libc::SYS_chmod as i32,
+    libc::SYS_fchmodat as i32,
+    libc::SYS_fchmodat2 as i32,
+];
 
 /// Sets up the seccomp notification filter and returns the notification file
 /// descriptor of the installed filter.
@@ -110,20 +116,53 @@ impl From<nix::Error> for SyscallError {
 }
 
 fn resolve_path_at(pid: u32, dirfd: u64, pathname_ptr: u64) -> SysResult<FdBackedPath> {
+    resolve_path_at_with_flags(pid, dirfd, pathname_ptr, 0)
+}
+
+fn resolve_path_at_with_flags(
+    pid: u32,
+    dirfd: u64,
+    pathname_ptr: u64,
+    flags: u64,
+) -> SysResult<FdBackedPath> {
+    let flags = flags as c_int;
+    let open_flags = if (flags & libc::AT_SYMLINK_NOFOLLOW) != 0 {
+        FdBackedPathFlags::SYMLINKS_NO_FOLLOW
+    } else {
+        FdBackedPathFlags::NONE
+    };
+
     let path_buf = copy_process_path(pid, pathname_ptr)
         .with_context(|| "[monitor] Failed to read path string from the target")?;
     if path_buf.is_absolute() {
-        return Ok(FdBackedPath::new(&path_buf)?);
+        return Ok(FdBackedPath::open(&path_buf, open_flags)?);
     }
+
     let dir_path = if dirfd as i32 == libc::AT_FDCWD {
         get_process_cwd(pid)
     } else {
         get_process_fd_path(pid, dirfd as RawFd)
     };
+
+    // Follow the behavior of f*at syscalls: If AT_EMPTY_PATH is set and
+    // pathname is empty, open the directory referred to by dirfd as the path.
+    if (flags & libc::AT_EMPTY_PATH != 0) && path_buf.is_empty() {
+        let dir_path = if (flags & libc::AT_SYMLINK_NOFOLLOW) != 0 {
+            // If AT_SYMLINK_NOFOLLOW is set, we *should* follow the /proc/<PID>/fd/<dirfd> symlink
+            // to open the actual directory, instead of the magic symlink itself.
+            std::fs::read_link(&dir_path).map_err(|e| {
+                SyscallError::Errno(Errno::from_raw(e.raw_os_error().unwrap_or(libc::EINVAL)))
+            })?
+        } else {
+            dir_path
+        };
+        return Ok(FdBackedPath::open(&dir_path, open_flags)?);
+    }
+
     if !dir_path.is_dir() {
         return Err(SyscallError::Errno(Errno::ENOTDIR));
     }
-    Ok(FdBackedPath::new(&dir_path.join(path_buf))?)
+    Ok(FdBackedPath::open(&dir_path.join(path_buf), open_flags)?)
 }
 
 trait SeccompContext {
@@ -157,6 +196,7 @@ impl<'fd> SeccompContext for &ScmpNotifReqContext<'fd> {
 }
 
 fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResult<()> {
+    debug!("handling syscall {}", req.nr());
     match req.nr() as i64 {
         libc::SYS_chmod => {
             let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
@@ -196,9 +236,40 @@ fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResul
                 FchmodatFlags::FollowSymlink,
             )?);
         }
+        libc::SYS_fchmodat2 => {
+            let dirfd = req.arg(0);
+            let mode = req.arg(2) as libc::mode_t;
+            let flags = req.arg(3);
+            let path = resolve_path_at_with_flags(req.pid(), dirfd, req.arg(1), flags)?;
+
+            if !ruleset.allows_path(&path, Permissions::WRITE) {
+                return Err(SyscallError::Errno(Errno::EPERM));
+            }
+
+            req.validate()?;
+
+            return syscall_wrap(unsafe {
+                libc::syscall(
+                    libc::SYS_fchmodat2,
+                    path.fd().as_raw_fd(),
+                    "\0".as_ptr(),
+                    mode,
+                    libc::AT_EMPTY_PATH,
+                )
+            });
+        }
         _ => {
             return Err(SyscallError::Errno(Errno::EPERM));
         }
+    }
+}
+
+/// Helper to convert a syscall return value to Result
+fn syscall_wrap(ret: c_long) -> SysResult<()> {
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(SyscallError::Errno(Errno::last()))
     }
 }
 
@@ -211,11 +282,11 @@ mod tests {
     use std::fs::{self, File};
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::Path;
     use tempfile::{NamedTempFile, tempdir};
 
-    #[derive(Debug)]
+    #[derive(Debug, Clone)]
     struct FakeSeccompReq {
         pid: u32,
         args: [u64; 6],
@@ -244,7 +315,7 @@ mod tests {
         }
     }
 
-    impl SeccompContext for FakeSeccompReq {
+    impl SeccompContext for &FakeSeccompReq {
         fn nr(&self) -> u32 {
             self.syscall_nr as u32
         }
@@ -284,7 +355,7 @@ mod tests {
         let mut req = FakeSeccompReq::new(libc::SYS_chmod as i32);
         req.set_arg(0, path_cstr.as_ptr() as u64)
             .set_arg(1, new_mode as u64);
-        match handle_path_syscall(req, &ruleset) {
+        match handle_path_syscall(&req, &ruleset) {
             Ok(()) => {
                 let metadata = fs::metadata(&path).unwrap();
                 assert_eq!(metadata.permissions().mode() & 0o777, new_mode);
@@ -305,7 +376,7 @@ mod tests {
         let mut req = FakeSeccompReq::new(libc::SYS_chmod as i32);
         req.set_arg(0, path_cstr.as_ptr() as u64)
             .set_arg(1, 0o640 as u64);
-        match handle_path_syscall(req, &RuleSet::default()) {
+        match handle_path_syscall(&req, &RuleSet::default()) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
@@ -323,7 +394,13 @@ mod tests {
         req.set_arg(0, path_cstr.as_ptr() as u64)
             .set_arg(1, 0o640 as u64)
             .deny_validation();
-        match handle_path_syscall(req, &ruleset) {
+        match handle_path_syscall(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+
+        let deny_rule = RuleSet::default();
+        match handle_path_syscall(&req, &deny_rule) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
@@ -347,7 +424,7 @@ mod tests {
             .set_arg(1, rel_cstr.as_ptr() as u64)
             .set_arg(2, new_mode as u64)
             .set_arg(3, 0u64);
-        handle_path_syscall(req, &ruleset).unwrap();
+        handle_path_syscall(&req, &ruleset).unwrap();
 
         let metadata = fs::metadata(&file_path).unwrap();
         assert_eq!(metadata.permissions().mode() & 0o777, new_mode);
@@ -358,7 +435,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let file_path = dir.path().join("abs-file");
         File::create(&file_path).unwrap();
-        fs::set_permissions(&file_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&file_path, fs::Permissions::from_mode(0o644)).unwrap();
 
         let ruleset = allow_ruleset(vec![file_path.as_path()], Permissions::WRITE);
         let new_mode = 0o640;
@@ -369,7 +446,7 @@ mod tests {
             .set_arg(1, abs_cstr.as_ptr() as u64)
             .set_arg(2, new_mode as u64)
             .set_arg(3, 0u64);
-        handle_path_syscall(req, &ruleset).unwrap();
+        handle_path_syscall(&req, &ruleset).unwrap();
 
         let metadata = fs::metadata(&file_path).unwrap();
         assert_eq!(metadata.permissions().mode() & 0o777, new_mode);
@@ -391,7 +468,7 @@ mod tests {
             .set_arg(1, rel_cstr.as_ptr() as u64)
             .set_arg(2, 0o640u64)
             .set_arg(3, libc::AT_SYMLINK_NOFOLLOW as u64);
-        match handle_path_syscall(req, &ruleset) {
+        match handle_path_syscall(&req, &ruleset) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EOPNOTSUPP),
             other => panic!("expected ENOSYS, got {:?}", other),
         }
@@ -412,7 +489,245 @@ mod tests {
             .set_arg(3, 0u64)
             .deny_validation();
 
-        match handle_path_syscall(req, &ruleset) {
+        match handle_path_syscall(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+
+        let deny_rule = RuleSet::default();
+        match handle_path_syscall(&req, &deny_rule) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn fchmodat2_relative_path_updates_mode() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("file");
+        File::create(&file_path).unwrap();
+        fs::set_permissions(&file_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let ruleset = allow_ruleset(vec![file_path.as_path()], Permissions::WRITE);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let new_mode = 0o660;
+        let rel_cstr = CString::new("file").unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_fchmodat2 as i32);
+        req.set_arg(0, dirfd as u64)
+            .set_arg(1, rel_cstr.as_ptr() as u64)
+            .set_arg(2, new_mode as u64)
+            .set_arg(3, 0u64);
+        handle_path_syscall(&req, &ruleset).unwrap();
+
+        let metadata = fs::metadata(&file_path).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, new_mode);
+
+        let deny_rule = RuleSet::default();
+        match handle_path_syscall(&req, &deny_rule) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn fchmodat2_absolute_path_updates_mode() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("abs-file");
+        File::create(&file_path).unwrap();
+        fs::set_permissions(&file_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let ruleset = allow_ruleset(vec![file_path.as_path()], Permissions::WRITE);
+        let new_mode = 0o640;
+        let abs_cstr = CString::new(file_path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_fchmodat2 as i32);
+        req.set_arg(0, libc::AT_FDCWD as u64)
+            .set_arg(1, abs_cstr.as_ptr() as u64)
+            .set_arg(2, new_mode as u64)
+            .set_arg(3, 0u64);
+        handle_path_syscall(&req, &ruleset).unwrap();
+
+        let metadata = fs::metadata(&file_path).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, new_mode);
+
+        let deny_rule = RuleSet::default();
+        match handle_path_syscall(&req, &deny_rule) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn fchmodat2_invalid_notification_returns_eperm() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
+
+        let mut req = FakeSeccompReq::new(libc::SYS_fchmodat2 as i32);
+        req.set_arg(0, libc::AT_FDCWD as u64)
+            .set_arg(1, path_cstr.as_ptr() as u64)
+            .set_arg(2, 0o640 as u64)
+            .set_arg(3, 0u64)
+            .deny_validation();
+
+        match handle_path_syscall(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn fchmodat2_empty_path_updates_file_mode() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
+        let empty = CString::new("").unwrap();
+        let new_mode = 0o640;
+
+        let mut req = FakeSeccompReq::new(libc::SYS_fchmodat2 as i32);
+        req.set_arg(0, tmp.as_file().as_raw_fd() as u64)
+            .set_arg(1, empty.as_ptr() as u64)
+            .set_arg(2, new_mode as u64)
+            .set_arg(3, libc::AT_EMPTY_PATH as u64);
+        handle_path_syscall(&req, &ruleset).unwrap();
+
+        let metadata = fs::metadata(&path).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, new_mode);
+
+        let deny_rule = RuleSet::default();
+        match handle_path_syscall(&req, &deny_rule) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn fchmodat2_empty_path_updates_directory_mode() {
+        let dir = tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let empty = CString::new("").unwrap();
+        let new_mode = 0o750;
+        let dir_file = File::open(dir.path()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_fchmodat2 as i32);
+        req.set_arg(0, dir_file.as_raw_fd() as u64)
+            .set_arg(1, empty.as_ptr() as u64)
+            .set_arg(2, new_mode as u64)
+            .set_arg(3, libc::AT_EMPTY_PATH as u64);
+        handle_path_syscall(&req, &ruleset).unwrap();
+
+        let metadata = fs::metadata(dir.path()).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, new_mode);
+
+        let deny_rule = RuleSet::default();
+        match handle_path_syscall(&req, &deny_rule) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn fchmodat2_empty_path_without_flag_returns_enotdir() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
+        let empty = CString::new("").unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_fchmodat2 as i32);
+        req.set_arg(0, tmp.as_file().as_raw_fd() as u64)
+            .set_arg(1, empty.as_ptr() as u64)
+            .set_arg(2, 0o640 as u64)
+            .set_arg(3, 0u64);
+
+        match handle_path_syscall(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::ENOTDIR),
+            other => panic!("expected ENOTDIR, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn fchmodat2_symlink_follow_updates_target() {
+        let dir = tempdir().unwrap();
+        let target_path = dir.path().join("target");
+        let link_path = dir.path().join("link");
+        File::create(&target_path).unwrap();
+        fs::set_permissions(&target_path, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&target_path, &link_path).unwrap();
+
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let rel_cstr = CString::new("link").unwrap();
+        let initial_link_mode = fs::symlink_metadata(&link_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let new_mode = 0o640;
+
+        let mut req = FakeSeccompReq::new(libc::SYS_fchmodat2 as i32);
+        req.set_arg(0, dirfd as u64)
+            .set_arg(1, rel_cstr.as_ptr() as u64)
+            .set_arg(2, new_mode as u64)
+            .set_arg(3, 0u64);
+        handle_path_syscall(&req, &ruleset).unwrap();
+
+        let target_mode = fs::metadata(&target_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(target_mode, new_mode);
+
+        let link_mode = fs::symlink_metadata(&link_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(link_mode, initial_link_mode);
+
+        let deny_rule = RuleSet::default();
+        match handle_path_syscall(&req, &deny_rule) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn fchmodat2_symlink_nofollow_updates_link_fails() {
+        let dir = tempdir().unwrap();
+        let target_path = dir.path().join("target");
+        let link_path = dir.path().join("link");
+        File::create(&target_path).unwrap();
+        fs::set_permissions(&target_path, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&target_path, &link_path).unwrap();
+
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let rel_cstr = CString::new("link").unwrap();
+        let new_link_mode = 0o640;
+
+        let mut req = FakeSeccompReq::new(libc::SYS_fchmodat2 as i32);
+        req.set_arg(0, dirfd as u64)
+            .set_arg(1, rel_cstr.as_ptr() as u64)
+            .set_arg(2, new_link_mode as u64)
+            .set_arg(3, libc::AT_SYMLINK_NOFOLLOW as u64);
+        // Changing the mode of a symlink is not supported on Linux
+        match handle_path_syscall(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EOPNOTSUPP),
+            other => panic!("expected EOPNOTSUPP, got {:?}", other),
+        }
+
+        let deny_rule = RuleSet::default();
+        match handle_path_syscall(&req, &deny_rule) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
