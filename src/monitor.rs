@@ -365,6 +365,7 @@ fn syscall_wrap(ret: c_long) -> SysResult<()> {
 mod tests {
     use super::*;
     use crate::rules::Rule;
+    use core::panic;
     use nix::errno::Errno;
     use nix::unistd::{Gid, getgid, getgroups};
     use std::ffi::CString;
@@ -378,23 +379,41 @@ mod tests {
     #[derive(Debug, Clone)]
     struct FakeSeccompReq {
         pid: u32,
-        args: [u64; 6],
+        args: Vec<u64>,
         syscall_nr: i32,
         validate_ok: bool,
     }
+
+    trait FakeSeccompArg {
+        fn as_u64(&self) -> u64;
+    }
+
+    macro_rules! impl_by_as_u64 {
+        ($($t:ty),*) => {
+            $(
+                impl FakeSeccompArg for $t {
+                    fn as_u64(&self) -> u64 {
+                        *self as u64
+                    }
+                }
+            )*
+        };
+    }
+
+    impl_by_as_u64!(u64, u32, i32, usize, *const libc::c_char);
 
     impl FakeSeccompReq {
         fn new(syscall_nr: i32) -> Self {
             Self {
                 pid: nix::unistd::getpid().as_raw() as u32,
                 syscall_nr,
-                args: [0u64; 6],
+                args: vec![],
                 validate_ok: true,
             }
         }
 
-        fn set_arg<T: Into<u64>>(&mut self, index: usize, value: T) -> &mut Self {
-            self.args[index] = value.into();
+        fn push_arg<T: FakeSeccompArg>(&mut self, value: T) -> &mut Self {
+            self.args.push(value.as_u64());
             self
         }
 
@@ -462,8 +481,7 @@ mod tests {
         let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
 
         let mut req = FakeSeccompReq::new(libc::SYS_chmod as i32);
-        req.set_arg(0, path_cstr.as_ptr() as u64)
-            .set_arg(1, new_mode as u64);
+        req.push_arg(path_cstr.as_ptr()).push_arg(new_mode);
         match handle_path_syscall(&req, &ruleset) {
             Ok(()) => {
                 let metadata = fs::metadata(&path).unwrap();
@@ -483,8 +501,7 @@ mod tests {
         let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
 
         let mut req = FakeSeccompReq::new(libc::SYS_chmod as i32);
-        req.set_arg(0, path_cstr.as_ptr() as u64)
-            .set_arg(1, 0o640 as u64);
+        req.push_arg(path_cstr.as_ptr()).push_arg(0o640);
         match handle_path_syscall(&req, &RuleSet::default()) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
@@ -500,8 +517,8 @@ mod tests {
         let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
 
         let mut req = FakeSeccompReq::new(libc::SYS_chmod as i32);
-        req.set_arg(0, path_cstr.as_ptr() as u64)
-            .set_arg(1, 0o640 as u64)
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg(0o640)
             .deny_validation();
         match handle_path_syscall(&req, &ruleset) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
@@ -525,9 +542,9 @@ mod tests {
         let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
 
         let mut req = FakeSeccompReq::new(libc::SYS_chown as i32);
-        req.set_arg(0, path_cstr.as_ptr() as u64)
-            .set_arg(1, u64::MAX)
-            .set_arg(2, new_gid.as_raw() as u64);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg(u64::MAX)
+            .push_arg(new_gid.as_raw());
 
         match handle_path_syscall(&req, &ruleset) {
             Ok(()) => {
@@ -545,9 +562,9 @@ mod tests {
         let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
 
         let mut req = FakeSeccompReq::new(libc::SYS_chown as i32);
-        req.set_arg(0, path_cstr.as_ptr() as u64)
-            .set_arg(1, u64::MAX)
-            .set_arg(2, getgid().as_raw() as u64);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg(u64::MAX)
+            .push_arg(getgid().as_raw());
 
         match handle_path_syscall(&req, &RuleSet::default()) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
@@ -564,9 +581,9 @@ mod tests {
 
         let invalid_uid = libc::uid_t::MAX as u64 + 1;
         let mut req = FakeSeccompReq::new(libc::SYS_chown as i32);
-        req.set_arg(0, path_cstr.as_ptr() as u64)
-            .set_arg(1, invalid_uid)
-            .set_arg(2, getgid().as_raw() as u64);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg(invalid_uid)
+            .push_arg(getgid().as_raw());
 
         match handle_path_syscall(&req, &ruleset) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EINVAL),
@@ -588,9 +605,9 @@ mod tests {
         let gid = alternative_symlink_gid(&link_path);
 
         let mut req = FakeSeccompReq::new(libc::SYS_lchown as i32);
-        req.set_arg(0, link_cstr.as_ptr() as u64)
-            .set_arg(1, u64::MAX)
-            .set_arg(2, gid.as_raw() as u64);
+        req.push_arg(link_cstr.as_ptr())
+            .push_arg(u64::MAX)
+            .push_arg(gid.as_raw());
 
         match handle_path_syscall(&req, &ruleset) {
             Ok(()) => {
@@ -613,9 +630,9 @@ mod tests {
         let link_cstr = CString::new(link_path.as_os_str().as_bytes()).unwrap();
 
         let mut req = FakeSeccompReq::new(libc::SYS_lchown as i32);
-        req.set_arg(0, link_cstr.as_ptr() as u64)
-            .set_arg(1, u64::MAX)
-            .set_arg(2, getgid().as_raw() as u64);
+        req.push_arg(link_cstr.as_ptr())
+            .push_arg(u64::MAX)
+            .push_arg(getgid().as_raw());
 
         match handle_path_syscall(&req, &RuleSet::default()) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
@@ -636,11 +653,11 @@ mod tests {
         let gid = alternative_gid(file_path.as_path());
 
         let mut req = FakeSeccompReq::new(libc::SYS_fchownat as i32);
-        req.set_arg(0, dirfd as u64)
-            .set_arg(1, rel_cstr.as_ptr() as u64)
-            .set_arg(2, u64::MAX)
-            .set_arg(3, gid.as_raw() as u64)
-            .set_arg(4, 0u64);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(u64::MAX)
+            .push_arg(gid.as_raw())
+            .push_arg(0u64);
 
         match handle_path_syscall(&req, &ruleset) {
             Ok(()) => {
@@ -661,11 +678,11 @@ mod tests {
         let gid = alternative_gid(file_path.as_path());
 
         let mut req = FakeSeccompReq::new(libc::SYS_fchownat as i32);
-        req.set_arg(0, file.as_raw_fd() as u64)
-            .set_arg(1, empty.as_ptr() as u64)
-            .set_arg(2, u64::MAX)
-            .set_arg(3, gid.as_raw() as u64)
-            .set_arg(4, libc::AT_EMPTY_PATH as u64);
+        req.push_arg(file.as_raw_fd())
+            .push_arg(empty.as_ptr())
+            .push_arg(u64::MAX)
+            .push_arg(gid.as_raw())
+            .push_arg(libc::AT_EMPTY_PATH);
 
         match handle_path_syscall(&req, &ruleset) {
             Ok(()) => {}
@@ -680,11 +697,11 @@ mod tests {
         let cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
 
         let mut req = FakeSeccompReq::new(libc::SYS_fchownat as i32);
-        req.set_arg(0, libc::AT_FDCWD as u64)
-            .set_arg(1, cstr.as_ptr() as u64)
-            .set_arg(2, u64::MAX)
-            .set_arg(3, getgid().as_raw() as u64)
-            .set_arg(4, 0u64);
+        req.push_arg(libc::AT_FDCWD)
+            .push_arg(cstr.as_ptr())
+            .push_arg(u64::MAX)
+            .push_arg(getgid().as_raw())
+            .push_arg(0u64);
 
         match handle_path_syscall(&req, &RuleSet::default()) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
@@ -700,11 +717,11 @@ mod tests {
         let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
 
         let mut req = FakeSeccompReq::new(libc::SYS_fchownat as i32);
-        req.set_arg(0, libc::AT_FDCWD as u64)
-            .set_arg(1, cstr.as_ptr() as u64)
-            .set_arg(2, u64::MAX)
-            .set_arg(3, getgid().as_raw() as u64)
-            .set_arg(4, (libc::AT_REMOVEDIR | libc::AT_SYMLINK_NOFOLLOW) as u64);
+        req.push_arg(libc::AT_FDCWD)
+            .push_arg(cstr.as_ptr())
+            .push_arg(u64::MAX)
+            .push_arg(getgid().as_raw())
+            .push_arg(libc::AT_REMOVEDIR | libc::AT_SYMLINK_NOFOLLOW);
 
         match handle_path_syscall(&req, &ruleset) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EOPNOTSUPP),
@@ -726,10 +743,10 @@ mod tests {
         let rel_cstr = CString::new("file").unwrap();
 
         let mut req = FakeSeccompReq::new(libc::SYS_fchmodat as i32);
-        req.set_arg(0, dirfd as u64)
-            .set_arg(1, rel_cstr.as_ptr() as u64)
-            .set_arg(2, new_mode as u64)
-            .set_arg(3, 0u64);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(new_mode)
+            .push_arg(0u64);
         handle_path_syscall(&req, &ruleset).unwrap();
 
         let metadata = fs::metadata(&file_path).unwrap();
@@ -748,10 +765,10 @@ mod tests {
         let abs_cstr = CString::new(file_path.as_os_str().as_bytes()).unwrap();
 
         let mut req = FakeSeccompReq::new(libc::SYS_fchmodat as i32);
-        req.set_arg(0, libc::AT_FDCWD as u64)
-            .set_arg(1, abs_cstr.as_ptr() as u64)
-            .set_arg(2, new_mode as u64)
-            .set_arg(3, 0u64);
+        req.push_arg(libc::AT_FDCWD)
+            .push_arg(abs_cstr.as_ptr())
+            .push_arg(new_mode)
+            .push_arg(0u64);
         handle_path_syscall(&req, &ruleset).unwrap();
 
         let metadata = fs::metadata(&file_path).unwrap();
@@ -770,10 +787,10 @@ mod tests {
         let rel_cstr = CString::new("file").unwrap();
 
         let mut req = FakeSeccompReq::new(libc::SYS_fchmodat as i32);
-        req.set_arg(0, dirfd as u64)
-            .set_arg(1, rel_cstr.as_ptr() as u64)
-            .set_arg(2, 0o640u64)
-            .set_arg(3, libc::AT_SYMLINK_NOFOLLOW as u64);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(0o640u64)
+            .push_arg(libc::AT_SYMLINK_NOFOLLOW);
         match handle_path_syscall(&req, &ruleset) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EOPNOTSUPP),
             other => panic!("expected ENOSYS, got {:?}", other),
@@ -789,10 +806,10 @@ mod tests {
         let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
 
         let mut req = FakeSeccompReq::new(libc::SYS_fchmodat as i32);
-        req.set_arg(0, libc::AT_FDCWD as u64)
-            .set_arg(1, path_cstr.as_ptr() as u64)
-            .set_arg(2, 0o640 as u64)
-            .set_arg(3, 0u64)
+        req.push_arg(libc::AT_FDCWD)
+            .push_arg(path_cstr.as_ptr())
+            .push_arg(0o640)
+            .push_arg(0u64)
             .deny_validation();
 
         match handle_path_syscall(&req, &ruleset) {
@@ -821,10 +838,10 @@ mod tests {
         let rel_cstr = CString::new("file").unwrap();
 
         let mut req = FakeSeccompReq::new(libc::SYS_fchmodat2 as i32);
-        req.set_arg(0, dirfd as u64)
-            .set_arg(1, rel_cstr.as_ptr() as u64)
-            .set_arg(2, new_mode as u64)
-            .set_arg(3, 0u64);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(new_mode)
+            .push_arg(0u64);
         handle_path_syscall(&req, &ruleset).unwrap();
 
         let metadata = fs::metadata(&file_path).unwrap();
@@ -850,10 +867,10 @@ mod tests {
         let abs_cstr = CString::new(file_path.as_os_str().as_bytes()).unwrap();
 
         let mut req = FakeSeccompReq::new(libc::SYS_fchmodat2 as i32);
-        req.set_arg(0, libc::AT_FDCWD as u64)
-            .set_arg(1, abs_cstr.as_ptr() as u64)
-            .set_arg(2, new_mode as u64)
-            .set_arg(3, 0u64);
+        req.push_arg(libc::AT_FDCWD)
+            .push_arg(abs_cstr.as_ptr())
+            .push_arg(new_mode)
+            .push_arg(0u64);
         handle_path_syscall(&req, &ruleset).unwrap();
 
         let metadata = fs::metadata(&file_path).unwrap();
@@ -875,10 +892,10 @@ mod tests {
         let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
 
         let mut req = FakeSeccompReq::new(libc::SYS_fchmodat2 as i32);
-        req.set_arg(0, libc::AT_FDCWD as u64)
-            .set_arg(1, path_cstr.as_ptr() as u64)
-            .set_arg(2, 0o640 as u64)
-            .set_arg(3, 0u64)
+        req.push_arg(libc::AT_FDCWD)
+            .push_arg(path_cstr.as_ptr())
+            .push_arg(0o640)
+            .push_arg(0u64)
             .deny_validation();
 
         match handle_path_syscall(&req, &ruleset) {
@@ -898,10 +915,10 @@ mod tests {
         let new_mode = 0o640;
 
         let mut req = FakeSeccompReq::new(libc::SYS_fchmodat2 as i32);
-        req.set_arg(0, tmp.as_file().as_raw_fd() as u64)
-            .set_arg(1, empty.as_ptr() as u64)
-            .set_arg(2, new_mode as u64)
-            .set_arg(3, libc::AT_EMPTY_PATH as u64);
+        req.push_arg(tmp.as_file().as_raw_fd())
+            .push_arg(empty.as_ptr())
+            .push_arg(new_mode)
+            .push_arg(libc::AT_EMPTY_PATH);
         handle_path_syscall(&req, &ruleset).unwrap();
 
         let metadata = fs::metadata(&path).unwrap();
@@ -925,10 +942,10 @@ mod tests {
         let dir_file = File::open(dir.path()).unwrap();
 
         let mut req = FakeSeccompReq::new(libc::SYS_fchmodat2 as i32);
-        req.set_arg(0, dir_file.as_raw_fd() as u64)
-            .set_arg(1, empty.as_ptr() as u64)
-            .set_arg(2, new_mode as u64)
-            .set_arg(3, libc::AT_EMPTY_PATH as u64);
+        req.push_arg(dir_file.as_raw_fd())
+            .push_arg(empty.as_ptr())
+            .push_arg(new_mode)
+            .push_arg(libc::AT_EMPTY_PATH);
         handle_path_syscall(&req, &ruleset).unwrap();
 
         let metadata = fs::metadata(dir.path()).unwrap();
@@ -951,10 +968,10 @@ mod tests {
         let empty = CString::new("").unwrap();
 
         let mut req = FakeSeccompReq::new(libc::SYS_fchmodat2 as i32);
-        req.set_arg(0, tmp.as_file().as_raw_fd() as u64)
-            .set_arg(1, empty.as_ptr() as u64)
-            .set_arg(2, 0o640 as u64)
-            .set_arg(3, 0u64);
+        req.push_arg(tmp.as_file().as_raw_fd())
+            .push_arg(empty.as_ptr())
+            .push_arg(0o640)
+            .push_arg(0u64);
 
         match handle_path_syscall(&req, &ruleset) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::ENOTDIR),
@@ -983,10 +1000,10 @@ mod tests {
         let new_mode = 0o640;
 
         let mut req = FakeSeccompReq::new(libc::SYS_fchmodat2 as i32);
-        req.set_arg(0, dirfd as u64)
-            .set_arg(1, rel_cstr.as_ptr() as u64)
-            .set_arg(2, new_mode as u64)
-            .set_arg(3, 0u64);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(new_mode)
+            .push_arg(0u64);
         handle_path_syscall(&req, &ruleset).unwrap();
 
         let target_mode = fs::metadata(&target_path).unwrap().permissions().mode() & 0o777;
@@ -1022,10 +1039,10 @@ mod tests {
         let new_link_mode = 0o640;
 
         let mut req = FakeSeccompReq::new(libc::SYS_fchmodat2 as i32);
-        req.set_arg(0, dirfd as u64)
-            .set_arg(1, rel_cstr.as_ptr() as u64)
-            .set_arg(2, new_link_mode as u64)
-            .set_arg(3, libc::AT_SYMLINK_NOFOLLOW as u64);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(new_link_mode)
+            .push_arg(libc::AT_SYMLINK_NOFOLLOW);
         // Changing the mode of a symlink is not supported on Linux
         match handle_path_syscall(&req, &ruleset) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EOPNOTSUPP),
