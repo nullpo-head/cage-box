@@ -20,7 +20,9 @@ use libseccomp::{ScmpNotifReq, ScmpNotifResp, error::SeccompErrno};
 use log::{debug, error};
 use nix::NixPath;
 use nix::errno::Errno;
+use nix::fcntl::AtFlags;
 use nix::sys::stat::{FchmodatFlags, Mode};
+use nix::unistd::{Gid, Uid, fchownat};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
 use crate::rules::{FdBackedPath, FdBackedPathFlags, Permissions, RuleSet};
@@ -35,6 +37,9 @@ static SYSCALL_TO_MONITOR: &[i32] = &[
     libc::SYS_chmod as i32,
     libc::SYS_fchmodat as i32,
     libc::SYS_fchmodat2 as i32,
+    libc::SYS_chown as i32,
+    libc::SYS_lchown as i32,
+    libc::SYS_fchownat as i32,
 ];
 
 /// Sets up the seccomp notification filter and returns the notification file
@@ -126,6 +131,10 @@ fn resolve_path_at_with_flags(
     flags: u64,
 ) -> SysResult<FdBackedPath> {
     let flags = flags as c_int;
+    let allowed = AtFlags::AT_SYMLINK_NOFOLLOW | AtFlags::AT_EMPTY_PATH;
+    if (flags & !allowed.bits() as c_int) != 0 {
+        return Err(SyscallError::Errno(Errno::EOPNOTSUPP));
+    }
     let open_flags = if (flags & libc::AT_SYMLINK_NOFOLLOW) != 0 {
         FdBackedPathFlags::SYMLINKS_NO_FOLLOW
     } else {
@@ -163,6 +172,25 @@ fn resolve_path_at_with_flags(
         return Err(SyscallError::Errno(Errno::ENOTDIR));
     }
     Ok(FdBackedPath::open(&dir_path.join(path_buf), open_flags)?)
+}
+
+fn parse_ugid(raw: u64) -> SysResult<Option<u32>> {
+    if raw == u64::MAX {
+        Ok(None)
+    } else if raw <= libc::gid_t::MAX as u64 {
+        Ok(Some(raw as u32))
+    } else {
+        Err(SyscallError::Errno(Errno::EINVAL))
+    }
+}
+
+fn parse_owner_group(owner_raw: u64, group_raw: u64) -> SysResult<(Option<Uid>, Option<Gid>)> {
+    let owner = parse_ugid(owner_raw)?.map(Uid::from_raw);
+    let group = parse_ugid(group_raw)?.map(Gid::from_raw);
+    if owner.is_none() && group.is_none() {
+        return Err(SyscallError::Errno(Errno::EINVAL));
+    }
+    Ok((owner, group))
 }
 
 trait SeccompContext {
@@ -258,6 +286,66 @@ fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResul
                 )
             });
         }
+        libc::SYS_chown => {
+            let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
+            if !ruleset.allows_path(&path, Permissions::WRITE) {
+                return Err(SyscallError::Errno(Errno::EPERM));
+            }
+
+            let (owner, group) = parse_owner_group(req.arg(1), req.arg(2))?;
+            req.validate()?;
+
+            fchownat(
+                Some(path.fd().as_raw_fd()),
+                "",
+                owner,
+                group,
+                AtFlags::AT_EMPTY_PATH,
+            )?;
+            Ok(())
+        }
+        libc::SYS_lchown => {
+            let path = resolve_path_at_with_flags(
+                req.pid(),
+                libc::AT_FDCWD as u64,
+                req.arg(0),
+                libc::AT_SYMLINK_NOFOLLOW as u64,
+            )?;
+
+            if !ruleset.allows_path(&path, Permissions::WRITE) {
+                return Err(SyscallError::Errno(Errno::EPERM));
+            }
+
+            let (owner, group) = parse_owner_group(req.arg(1), req.arg(2))?;
+            req.validate()?;
+
+            fchownat(
+                Some(path.fd().as_raw_fd()),
+                "",
+                owner,
+                group,
+                AtFlags::AT_EMPTY_PATH,
+            )?;
+            Ok(())
+        }
+        libc::SYS_fchownat => {
+            let path = resolve_path_at_with_flags(req.pid(), req.arg(0), req.arg(1), req.arg(4))?;
+            if !ruleset.allows_path(&path, Permissions::WRITE) {
+                return Err(SyscallError::Errno(Errno::EPERM));
+            }
+
+            let (owner, group) = parse_owner_group(req.arg(2), req.arg(3))?;
+            req.validate()?;
+
+            fchownat(
+                Some(path.fd().as_raw_fd()),
+                "",
+                owner,
+                group,
+                AtFlags::AT_EMPTY_PATH,
+            )?;
+            Ok(())
+        }
         _ => {
             return Err(SyscallError::Errno(Errno::EPERM));
         }
@@ -278,11 +366,12 @@ mod tests {
     use super::*;
     use crate::rules::Rule;
     use nix::errno::Errno;
+    use nix::unistd::{Gid, getgid, getgroups};
     use std::ffi::CString;
     use std::fs::{self, File};
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::path::Path;
     use tempfile::{NamedTempFile, tempdir};
 
@@ -340,6 +429,26 @@ mod tests {
             .map(|path| Rule::Allow(perms, fs::canonicalize(path).unwrap()))
             .collect();
         RuleSet { rules }
+    }
+
+    fn alternative_gid_from(gid: u32) -> Gid {
+        getgroups()
+            .expect("getgroups failed")
+            .into_iter()
+            .find(|g| g.as_raw() != gid)
+            .expect("no alternative supplementary group")
+    }
+
+    /// Get a group ID different from the current one of the given path
+    /// which the current user can set without being root.
+    fn alternative_gid(path: &Path) -> Gid {
+        alternative_gid_from(fs::metadata(path).unwrap().gid())
+    }
+
+    /// Get a group ID different from the current one of the given path
+    /// which the current user can set without being root.
+    fn alternative_symlink_gid(path: &Path) -> Gid {
+        alternative_gid_from(fs::symlink_metadata(path).unwrap().gid())
     }
 
     #[test]
@@ -403,6 +512,203 @@ mod tests {
         match handle_path_syscall(&req, &deny_rule) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn chown_allowed_path_updates_group() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
+        let new_gid = alternative_gid(path.as_path());
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_chown as i32);
+        req.set_arg(0, path_cstr.as_ptr() as u64)
+            .set_arg(1, u64::MAX)
+            .set_arg(2, new_gid.as_raw() as u64);
+
+        match handle_path_syscall(&req, &ruleset) {
+            Ok(()) => {
+                let metadata = fs::metadata(&path).unwrap();
+                assert_eq!(metadata.gid(), new_gid.as_raw());
+            }
+            other => panic!("unexpected result: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn chown_denied_path_returns_eperm() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_chown as i32);
+        req.set_arg(0, path_cstr.as_ptr() as u64)
+            .set_arg(1, u64::MAX)
+            .set_arg(2, getgid().as_raw() as u64);
+
+        match handle_path_syscall(&req, &RuleSet::default()) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn chown_invalid_owner_returns_einval() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
+
+        let invalid_uid = libc::uid_t::MAX as u64 + 1;
+        let mut req = FakeSeccompReq::new(libc::SYS_chown as i32);
+        req.set_arg(0, path_cstr.as_ptr() as u64)
+            .set_arg(1, invalid_uid)
+            .set_arg(2, getgid().as_raw() as u64);
+
+        match handle_path_syscall(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EINVAL),
+            other => panic!("expected EINVAL, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn lchown_symlink_does_not_touch_target() {
+        let dir = tempdir().unwrap();
+        let target_path = dir.path().join("target");
+        let link_path = dir.path().join("link");
+        File::create(&target_path).unwrap();
+        symlink(&target_path, &link_path).unwrap();
+
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let link_cstr = CString::new(link_path.as_os_str().as_bytes()).unwrap();
+        let target_gid_before = fs::metadata(&target_path).unwrap().gid();
+        let gid = alternative_symlink_gid(&link_path);
+
+        let mut req = FakeSeccompReq::new(libc::SYS_lchown as i32);
+        req.set_arg(0, link_cstr.as_ptr() as u64)
+            .set_arg(1, u64::MAX)
+            .set_arg(2, gid.as_raw() as u64);
+
+        match handle_path_syscall(&req, &ruleset) {
+            Ok(()) => {
+                let symlink_gid_after = fs::symlink_metadata(&link_path).unwrap().gid();
+                assert_eq!(symlink_gid_after, gid.as_raw());
+                let target_gid_after = fs::metadata(&target_path).unwrap().gid();
+                assert_eq!(target_gid_after, target_gid_before);
+            }
+            other => panic!("unexpected result: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn lchown_denied_returns_eperm() {
+        let dir = tempdir().unwrap();
+        let target_path = dir.path().join("target");
+        let link_path = dir.path().join("link");
+        File::create(&target_path).unwrap();
+        symlink(&target_path, &link_path).unwrap();
+        let link_cstr = CString::new(link_path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_lchown as i32);
+        req.set_arg(0, link_cstr.as_ptr() as u64)
+            .set_arg(1, u64::MAX)
+            .set_arg(2, getgid().as_raw() as u64);
+
+        match handle_path_syscall(&req, &RuleSet::default()) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn fchownat_relative_path_updates_group() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("file");
+        File::create(&file_path).unwrap();
+
+        let ruleset = allow_ruleset(vec![file_path.as_path()], Permissions::WRITE);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let rel_cstr = CString::new("file").unwrap();
+        let gid = alternative_gid(file_path.as_path());
+
+        let mut req = FakeSeccompReq::new(libc::SYS_fchownat as i32);
+        req.set_arg(0, dirfd as u64)
+            .set_arg(1, rel_cstr.as_ptr() as u64)
+            .set_arg(2, u64::MAX)
+            .set_arg(3, gid.as_raw() as u64)
+            .set_arg(4, 0u64);
+
+        match handle_path_syscall(&req, &ruleset) {
+            Ok(()) => {
+                let metadata = fs::metadata(&file_path).unwrap();
+                assert_eq!(metadata.gid(), gid.as_raw());
+            }
+            other => panic!("unexpected result: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn fchownat_empty_path_uses_dirfd() {
+        let tmp = NamedTempFile::new().unwrap();
+        let file_path = tmp.path().to_path_buf();
+        let file = tmp.reopen().unwrap();
+        let ruleset = allow_ruleset(vec![file_path.as_path()], Permissions::WRITE);
+        let empty = CString::new("").unwrap();
+        let gid = alternative_gid(file_path.as_path());
+
+        let mut req = FakeSeccompReq::new(libc::SYS_fchownat as i32);
+        req.set_arg(0, file.as_raw_fd() as u64)
+            .set_arg(1, empty.as_ptr() as u64)
+            .set_arg(2, u64::MAX)
+            .set_arg(3, gid.as_raw() as u64)
+            .set_arg(4, libc::AT_EMPTY_PATH as u64);
+
+        match handle_path_syscall(&req, &ruleset) {
+            Ok(()) => {}
+            other => panic!("unexpected result: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn fchownat_denied_returns_eperm() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_fchownat as i32);
+        req.set_arg(0, libc::AT_FDCWD as u64)
+            .set_arg(1, cstr.as_ptr() as u64)
+            .set_arg(2, u64::MAX)
+            .set_arg(3, getgid().as_raw() as u64)
+            .set_arg(4, 0u64);
+
+        match handle_path_syscall(&req, &RuleSet::default()) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn fchownat_invalid_flags_returns_eopnotsupp() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
+
+        let mut req = FakeSeccompReq::new(libc::SYS_fchownat as i32);
+        req.set_arg(0, libc::AT_FDCWD as u64)
+            .set_arg(1, cstr.as_ptr() as u64)
+            .set_arg(2, u64::MAX)
+            .set_arg(3, getgid().as_raw() as u64)
+            .set_arg(4, (libc::AT_REMOVEDIR | libc::AT_SYMLINK_NOFOLLOW) as u64);
+
+        match handle_path_syscall(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EOPNOTSUPP),
+            other => panic!("expected EOPNOTSUPP, got {:?}", other),
         }
     }
 
