@@ -18,6 +18,7 @@ use libseccomp::{ScmpAction, ScmpFilterContext, ScmpNotifReq, ScmpSyscall};
 use log::{debug, warn};
 use nix::errno::Errno;
 use nix::sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags};
+use std::fs::{File, OpenOptions};
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
@@ -92,6 +93,47 @@ pub fn copy_process_string(pid: u32, remote_addr: u64) -> std::result::Result<Ve
 pub fn copy_process_path(pid: u32, remote_addr: u64) -> std::result::Result<PathBuf, PeekError> {
     let bytes = copy_process_string(pid, remote_addr)?;
     Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+}
+
+/// A handle to the target process. It allows to write to the process memory
+/// while guaranteeing the target process is still the original one.
+pub struct ProcessMemory(File);
+
+impl ProcessMemory {
+    /// Opens the memory of the given process.
+    pub fn open(pid: u32) -> std::result::Result<Self, PeekError> {
+        let path = format!("/proc/{}/mem", pid);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => PeekError::SyscallError(Errno::EINVAL),
+                std::io::ErrorKind::PermissionDenied => {
+                    // This shouldn't happen since we are the parent of pid
+                    PeekError::Unexpected(anyhow!("Permission denied opening {}", path))
+                }
+                _ => PeekError::Unexpected(anyhow!(e).context(format!("Opening {} failed", path))),
+            })?;
+        Ok(ProcessMemory(file))
+    }
+
+    /// Writes data to the target process memory at the given address.
+    pub fn write(&mut self, addr: u64, data: &[u8]) -> std::result::Result<(), PeekError> {
+        let mut written = 0;
+        while written < data.len() {
+            let n = match nix::sys::uio::pwrite(&self.0, &data[written..], addr as i64) {
+                Ok(n) => n,
+                Err(e) => match e {
+                    Errno::EFAULT | Errno::EINVAL => return Err(PeekError::SyscallError(e)),
+                    Errno::EAGAIN | Errno::EINTR => continue, // retry
+                    _ => return Err(PeekError::Unexpected(anyhow!(e).context("pwrite failed"))),
+                },
+            };
+            written += n;
+        }
+        Ok(())
+    }
 }
 
 /// Returns the working directory of the process with the given PID.
@@ -199,6 +241,7 @@ mod tests {
     use nix::sys::signal;
     use nix::unistd::{ForkResult, fork, getpid};
     use std::ffi::CString;
+    use std::fs::File;
     use std::os::fd::AsFd;
     use std::os::unix::ffi::OsStrExt;
     use std::process::exit;
@@ -255,6 +298,47 @@ mod tests {
                 "expected UnexpectedError for perm-like error, got: {:?}",
                 other
             ),
+        }
+    }
+
+    #[test]
+    fn process_memory_write_updates_file() {
+        let pid = getpid().as_raw() as u32;
+        let mut memory = ProcessMemory::open(pid).expect("open process memory");
+        let mut buf = [0u8; 5];
+        let addr = buf.as_mut_ptr() as u64;
+
+        memory
+            .write(addr, b"hello")
+            .expect("write into process memory");
+
+        assert_eq!(&buf, b"hello");
+    }
+
+    #[test]
+    fn process_memory_write_returns_syscall_error_on_invalid_offset() {
+        let pid = getpid().as_raw() as u32;
+        let mut memory = ProcessMemory::open(pid).expect("open process memory");
+
+        match memory.write(u64::MAX, b"x").unwrap_err() {
+            PeekError::SyscallError(errno) => {
+                assert_eq!(errno, Errno::EINVAL);
+            }
+            other => panic!("expected SyscallError(EINVAL), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn process_memory_write_returns_unexpected_on_write_failure() {
+        let pid = getpid().as_raw() as u32;
+        let named = NamedTempFile::new().unwrap();
+        let mut memory = ProcessMemory::open(pid).expect("open process memory");
+        // Open a file in read-only mode so writes will fail
+        memory.0 = File::open(named.path()).unwrap();
+
+        match memory.write(0, b"hi").unwrap_err() {
+            PeekError::Unexpected(_) => {}
+            other => panic!("expected Unexpected error, got {other:?}"),
         }
     }
 
