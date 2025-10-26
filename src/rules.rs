@@ -124,9 +124,18 @@ impl RuleSet {
     pub fn allows_path(&self, path: &FdBackedPath, perms: Permissions) -> bool {
         for rule in &self.rules {
             if rule.allows_path(path, perms) {
+                debug!(
+                    "Path {:?} allowed by rule {:?}",
+                    std::fs::read_link(path.path()).ok(),
+                    rule
+                );
                 return true;
             }
         }
+        debug!(
+            "Path {:?} not allowed by any rule",
+            std::fs::read_link(path.path()).ok()
+        );
         false
     }
 }

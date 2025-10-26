@@ -119,10 +119,14 @@ impl ProcessMemory {
     }
 
     /// Writes data to the target process memory at the given address.
-    pub fn write(&mut self, addr: u64, data: &[u8]) -> std::result::Result<(), PeekError> {
+    pub fn write_bytes(&mut self, addr: u64, data: &[u8]) -> std::result::Result<(), PeekError> {
         let mut written = 0;
         while written < data.len() {
-            let n = match nix::sys::uio::pwrite(&self.0, &data[written..], addr as i64) {
+            let n = match nix::sys::uio::pwrite(
+                &self.0,
+                &data[written..],
+                (addr + written as u64) as i64,
+            ) {
                 Ok(n) => n,
                 Err(e) => match e {
                     Errno::EFAULT | Errno::EINVAL => return Err(PeekError::SyscallError(e)),
@@ -133,6 +137,14 @@ impl ProcessMemory {
             written += n;
         }
         Ok(())
+    }
+
+    pub fn write<T: bytemuck::NoUninit>(
+        &mut self,
+        addr: u64,
+        value: &T,
+    ) -> std::result::Result<(), PeekError> {
+        self.write_bytes(addr, bytemuck::bytes_of(value))
     }
 }
 

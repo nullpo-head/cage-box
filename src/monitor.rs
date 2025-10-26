@@ -14,6 +14,7 @@
  * limitations under the License.
  **/
 use anyhow::{Context, Result};
+use bytemuck::NoUninit;
 use libc::{c_int, c_long};
 use libseccomp::notify_id_valid;
 use libseccomp::{ScmpNotifReq, ScmpNotifResp, error::SeccompErrno};
@@ -21,13 +22,13 @@ use log::{debug, error};
 use nix::NixPath;
 use nix::errno::Errno;
 use nix::fcntl::AtFlags;
-use nix::sys::stat::{FchmodatFlags, Mode};
+use nix::sys::stat::{FchmodatFlags, Mode, fstat};
 use nix::unistd::{Gid, Uid, fchownat};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
 use crate::rules::{FdBackedPath, FdBackedPathFlags, Permissions, RuleSet};
 use crate::seccomp::{
-    self, PeekError, copy_process_path, get_process_cwd, get_process_fd_path,
+    self, PeekError, ProcessMemory, copy_process_path, get_process_cwd, get_process_fd_path,
     monitor_seccomp_notifications,
 };
 
@@ -40,6 +41,8 @@ static SYSCALL_TO_MONITOR: &[i32] = &[
     libc::SYS_chown as i32,
     libc::SYS_lchown as i32,
     libc::SYS_fchownat as i32,
+    libc::SYS_stat as i32,
+    libc::SYS_newfstatat as i32,
 ];
 
 /// Sets up the seccomp notification filter and returns the notification file
@@ -131,7 +134,9 @@ fn resolve_path_at_with_flags(
     flags: u64,
 ) -> SysResult<FdBackedPath> {
     let flags = flags as c_int;
-    let allowed = AtFlags::AT_SYMLINK_NOFOLLOW | AtFlags::AT_EMPTY_PATH;
+    // To be precise, AT_NO_AUTOMOUNT should be supported only by stat family,
+    // but for simplicity, we just allow it for all f*at syscalls.
+    let allowed = AtFlags::AT_SYMLINK_NOFOLLOW | AtFlags::AT_EMPTY_PATH | AtFlags::AT_NO_AUTOMOUNT;
     if (flags & !allowed.bits() as c_int) != 0 {
         return Err(SyscallError::Errno(Errno::EOPNOTSUPP));
     }
@@ -184,6 +189,16 @@ fn parse_ugid(raw: u64) -> SysResult<Option<u32>> {
     }
 }
 
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy)]
+struct StatBytes(nix::sys::stat::FileStat);
+
+// SAFETY:
+/// - FileStat is #[repr(C)]
+/// - FileStat does not contain any implicit padding bytes. Only explicit padding.
+/// - All fields of FileStat are NoUninit and Zeroable. (int or array of int)
+unsafe impl NoUninit for StatBytes {}
+
 fn parse_owner_group(owner_raw: u64, group_raw: u64) -> SysResult<(Option<Uid>, Option<Gid>)> {
     let owner = parse_ugid(owner_raw)?.map(Uid::from_raw);
     let group = parse_ugid(group_raw)?.map(Gid::from_raw);
@@ -224,7 +239,10 @@ impl<'fd> SeccompContext for &ScmpNotifReqContext<'fd> {
 }
 
 fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResult<()> {
-    debug!("handling syscall {}", req.nr());
+    debug!(
+        "handling syscall {:?}",
+        libseccomp::ScmpSyscall::from_raw_syscall(req.nr() as i32).get_name()
+    );
     match req.nr() as i64 {
         libc::SYS_chmod => {
             let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
@@ -346,6 +364,54 @@ fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResul
             )?;
             Ok(())
         }
+        libc::SYS_stat => {
+            let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
+            if !ruleset.allows_path(&path, Permissions::empty()) {
+                return Err(SyscallError::Errno(Errno::EPERM));
+            }
+
+            req.validate()?;
+
+            let statbuf_addr = req.arg(1);
+            if statbuf_addr == 0 {
+                return Err(SyscallError::Errno(Errno::EFAULT));
+            }
+
+            let stat_result = fstat(path.fd().as_raw_fd())?;
+            let mut mem = ProcessMemory::open(req.pid())?;
+
+            req.validate()?;
+
+            let stat_bytes = StatBytes(stat_result);
+            mem.write(statbuf_addr, &stat_bytes)?;
+            Ok(())
+        }
+        libc::SYS_newfstatat => {
+            let dirfd = req.arg(0);
+            let pathname = req.arg(1);
+            let statbuf_addr = req.arg(2);
+            let flags = req.arg(3);
+
+            if statbuf_addr == 0 {
+                return Err(SyscallError::Errno(Errno::EFAULT));
+            }
+
+            let path = resolve_path_at_with_flags(req.pid(), dirfd, pathname, flags)?;
+            if !ruleset.allows_path(&path, Permissions::empty()) {
+                return Err(SyscallError::Errno(Errno::EPERM));
+            }
+
+            req.validate()?;
+
+            let stat_result = fstat(path.fd().as_raw_fd())?;
+            let mut mem = ProcessMemory::open(req.pid())?;
+
+            req.validate()?;
+
+            let stat_bytes = StatBytes(stat_result);
+            mem.write(statbuf_addr, &stat_bytes)?;
+            Ok(())
+        }
         _ => {
             return Err(SyscallError::Errno(Errno::EPERM));
         }
@@ -370,6 +436,7 @@ mod tests {
     use nix::unistd::{Gid, getgid, getgroups};
     use std::ffi::CString;
     use std::fs::{self, File};
+    use std::mem::MaybeUninit;
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -1054,5 +1121,116 @@ mod tests {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn stat_allowed_path_writes_metadata() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::READ);
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mut stat_buf = MaybeUninit::<libc::stat>::uninit();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_stat as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg(stat_buf.as_mut_ptr() as usize);
+
+        handle_path_syscall(&req, &ruleset).unwrap();
+
+        let statbuf = unsafe { stat_buf.assume_init() };
+        assert_eq!((statbuf.st_mode as u32) & libc::S_IFMT, libc::S_IFREG);
+
+        // A WRITE permission is also sufficient for stat
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
+
+        handle_path_syscall(&req, &ruleset).unwrap();
+
+        let statbuf = unsafe { stat_buf.assume_init() };
+        assert_eq!((statbuf.st_mode as u32) & libc::S_IFMT, libc::S_IFREG);
+    }
+
+    #[test]
+    fn stat_denied_path_returns_eperm() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mut stat_buf = MaybeUninit::<libc::stat>::uninit();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_stat as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg(stat_buf.as_mut_ptr() as usize);
+
+        match handle_path_syscall(&req, &RuleSet::default()) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn stat_null_pointer_returns_efault() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::READ);
+
+        let mut req = FakeSeccompReq::new(libc::SYS_stat as i32);
+        req.push_arg(path_cstr.as_ptr()).push_arg(0usize);
+
+        match handle_path_syscall(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EFAULT),
+            other => panic!("expected EFAULT, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn newfstatat_relative_path_writes_metadata() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("file");
+        File::create(&file_path).unwrap();
+
+        let ruleset = allow_ruleset(vec![file_path.as_path()], Permissions::READ);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let rel_cstr = CString::new("file").unwrap();
+        let mut stat_buf = MaybeUninit::<libc::stat>::uninit();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_newfstatat as i32);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(stat_buf.as_mut_ptr() as usize)
+            .push_arg(0u64);
+
+        handle_path_syscall(&req, &ruleset).unwrap();
+
+        let statbuf = unsafe { stat_buf.assume_init() };
+        assert_eq!((statbuf.st_mode as u32) & libc::S_IFMT, libc::S_IFREG);
+
+        // A WRITE permission is also sufficient for stat
+        let ruleset = allow_ruleset(vec![file_path.as_path()], Permissions::WRITE);
+
+        handle_path_syscall(&req, &ruleset).unwrap();
+
+        let statbuf = unsafe { stat_buf.assume_init() };
+        assert_eq!((statbuf.st_mode as u32) & libc::S_IFMT, libc::S_IFREG);
+    }
+
+    #[test]
+    fn newfstatat_absolute_path_writes_metadata() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::READ);
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mut stat_buf = MaybeUninit::<libc::stat>::uninit();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_newfstatat as i32);
+        req.push_arg(libc::AT_FDCWD)
+            .push_arg(path_cstr.as_ptr())
+            .push_arg(stat_buf.as_mut_ptr() as usize)
+            .push_arg(0u64);
+
+        handle_path_syscall(&req, &ruleset).unwrap();
+
+        let statbuf = unsafe { stat_buf.assume_init() };
+        assert_eq!((statbuf.st_mode as u32) & libc::S_IFMT, libc::S_IFREG);
     }
 }

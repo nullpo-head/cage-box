@@ -158,6 +158,7 @@ fn integration_allow_chmod_succeeds() {
         let allow_spec = format!("{}@w", file_path.to_str().unwrap());
         let out = Command::new(&bin)
             .args(&[
+                "--verbose",
                 "--allow-path",
                 "%system_bins@rx",
                 "--allow-path",
@@ -169,6 +170,7 @@ fn integration_allow_chmod_succeeds() {
                 "0600",
                 file_path.to_str().unwrap(),
             ])
+            .env("RUST_LOG", "debug")
             .output()
             .expect("failed to run cage-box");
 
