@@ -23,7 +23,7 @@ use nix::NixPath;
 use nix::errno::Errno;
 use nix::fcntl::AtFlags;
 use nix::sys::stat::{FchmodatFlags, Mode, fstat};
-use nix::unistd::{Gid, Uid, fchownat};
+use nix::unistd::{AccessFlags, Gid, Uid, faccessat, fchownat};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
 use crate::rules::{FdBackedPath, FdBackedPathFlags, Permissions, RuleSet};
@@ -35,12 +35,15 @@ use crate::seccomp::{
 /// Enumeration of syscalls we should monitor, which are not covered by
 /// Landlock. This list is not exhaustive yet.
 static SYSCALL_TO_MONITOR: &[i32] = &[
+    libc::SYS_access as i32,
     libc::SYS_chmod as i32,
     libc::SYS_fchmodat as i32,
     libc::SYS_fchmodat2 as i32,
     libc::SYS_chown as i32,
     libc::SYS_lchown as i32,
     libc::SYS_fchownat as i32,
+    libc::SYS_faccessat as i32,
+    libc::SYS_faccessat2 as i32,
     libc::SYS_stat as i32,
     libc::SYS_newfstatat as i32,
 ];
@@ -363,6 +366,80 @@ fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResul
                 AtFlags::AT_EMPTY_PATH,
             )?;
             Ok(())
+        }
+        libc::SYS_access => {
+            let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
+            if !ruleset.allows_path(&path, Permissions::empty()) {
+                return Err(SyscallError::Errno(Errno::EPERM));
+            }
+
+            req.validate()?;
+
+            let mode = req.arg(1) as c_int;
+            let access_mode =
+                AccessFlags::from_bits(mode).ok_or(SyscallError::Errno(Errno::EINVAL))?;
+
+            faccessat(
+                Some(path.fd().as_raw_fd()),
+                "",
+                access_mode,
+                AtFlags::AT_EMPTY_PATH,
+            )?;
+            Ok(())
+        }
+        libc::SYS_faccessat => {
+            let dirfd = req.arg(0);
+            let path = resolve_path_at(req.pid(), dirfd, req.arg(1))?;
+            if !ruleset.allows_path(&path, Permissions::empty()) {
+                return Err(SyscallError::Errno(Errno::EPERM));
+            }
+
+            req.validate()?;
+
+            let mode = req.arg(2) as c_int;
+            let flags = req.arg(3);
+            if flags != 0 {
+                return Err(SyscallError::Errno(Errno::EOPNOTSUPP));
+            }
+
+            let access_mode =
+                AccessFlags::from_bits(mode).ok_or(SyscallError::Errno(Errno::EINVAL))?;
+
+            faccessat(
+                Some(path.fd().as_raw_fd()),
+                "",
+                access_mode,
+                AtFlags::AT_EMPTY_PATH,
+            )?;
+            Ok(())
+        }
+        libc::SYS_faccessat2 => {
+            let dirfd = req.arg(0);
+            let pathname = req.arg(1);
+            let mode = req.arg(2) as c_int;
+            let flags = req.arg(3);
+            if (flags & libc::AT_EACCESS as u64) != 0 {
+                return Err(SyscallError::Errno(Errno::EOPNOTSUPP));
+            }
+            let path = resolve_path_at_with_flags(req.pid(), dirfd, pathname, flags)?;
+            if !ruleset.allows_path(&path, Permissions::empty()) {
+                return Err(SyscallError::Errno(Errno::EPERM));
+            }
+
+            req.validate()?;
+
+            let access_mode =
+                AccessFlags::from_bits(mode).ok_or(SyscallError::Errno(Errno::EINVAL))?;
+            let ret = unsafe {
+                libc::syscall(
+                    libc::SYS_faccessat2,
+                    path.fd().as_raw_fd(),
+                    "\0".as_ptr() as *const libc::c_char,
+                    access_mode.bits(),
+                    libc::AT_EMPTY_PATH,
+                )
+            };
+            syscall_wrap(ret)
         }
         libc::SYS_stat => {
             let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
@@ -1121,6 +1198,218 @@ mod tests {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn access_allowed_path_succeeds() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::READ);
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_access as i32);
+        req.push_arg(path_cstr.as_ptr()).push_arg(libc::F_OK as u64);
+
+        match handle_path_syscall(&req, &ruleset) {
+            Ok(()) => {}
+            other => panic!("unexpected result: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn access_denied_returns_eperm() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_access as i32);
+        req.push_arg(path_cstr.as_ptr()).push_arg(libc::F_OK as u64);
+
+        match handle_path_syscall(&req, &RuleSet::default()) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn faccessat_relative_path_succeeds() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("file");
+        File::create(&file_path).unwrap();
+
+        let ruleset = allow_ruleset(vec![file_path.as_path()], Permissions::READ);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let rel_cstr = CString::new("file").unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_faccessat as i32);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(libc::F_OK as u64)
+            .push_arg(0u64);
+
+        match handle_path_syscall(&req, &ruleset) {
+            Ok(()) => {}
+            other => panic!("unexpected result: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn faccessat_invalid_flags_returns_eopnotsupp() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("file");
+        File::create(&file_path).unwrap();
+        let rel_cstr = CString::new("file").unwrap();
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let ruleset = allow_ruleset(vec![file_path.as_path()], Permissions::READ);
+
+        let mut req = FakeSeccompReq::new(libc::SYS_faccessat as i32);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(libc::F_OK as u64)
+            .push_arg(libc::AT_SYMLINK_NOFOLLOW as u64);
+
+        match handle_path_syscall(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EOPNOTSUPP),
+            other => panic!("expected EOPNOTSUPP, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn faccessat_absolute_path_succeeds() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::READ);
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_faccessat as i32);
+        req.push_arg(libc::AT_FDCWD)
+            .push_arg(path_cstr.as_ptr())
+            .push_arg(libc::F_OK as u64)
+            .push_arg(0u64);
+
+        match handle_path_syscall(&req, &ruleset) {
+            Ok(()) => {}
+            other => panic!("unexpected result: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn faccessat2_relative_path_succeeds() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("file");
+        File::create(&file_path).unwrap();
+
+        let ruleset = allow_ruleset(vec![file_path.as_path()], Permissions::READ);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let rel_cstr = CString::new("file").unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_faccessat2 as i32);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(libc::F_OK as u64)
+            .push_arg(0u64);
+
+        match handle_path_syscall(&req, &ruleset) {
+            Ok(()) => {}
+            other => panic!("unexpected result: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn faccessat2_invalid_flags_returns_eopnotsupp() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("file");
+        File::create(&file_path).unwrap();
+        let rel_cstr = CString::new("file").unwrap();
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let ruleset = allow_ruleset(vec![file_path.as_path()], Permissions::READ);
+
+        let mut req = FakeSeccompReq::new(libc::SYS_faccessat2 as i32);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(libc::F_OK as u64)
+            .push_arg(libc::AT_REMOVEDIR as u64);
+
+        match handle_path_syscall(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EOPNOTSUPP),
+            other => panic!("expected EOPNOTSUPP, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn faccessat2_absolute_path_succeeds() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::READ);
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_faccessat2 as i32);
+        req.push_arg(libc::AT_FDCWD)
+            .push_arg(path_cstr.as_ptr())
+            .push_arg(libc::F_OK as u64)
+            .push_arg(0u64);
+
+        match handle_path_syscall(&req, &ruleset) {
+            Ok(()) => {}
+            other => panic!("unexpected result: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn faccessat2_eaccess_flag_returns_eopnotsupp() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("file");
+        File::create(&file_path).unwrap();
+        let rel_cstr = CString::new("file").unwrap();
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let ruleset = allow_ruleset(vec![file_path.as_path()], Permissions::READ);
+
+        let mut req = FakeSeccompReq::new(libc::SYS_faccessat2 as i32);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(libc::F_OK as u64)
+            .push_arg(libc::AT_EACCESS as u64);
+
+        match handle_path_syscall(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EOPNOTSUPP),
+            other => panic!("expected EOPNOTSUPP, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn access_family_write_permission_suffices() {
+        // access family should be allowed only with WRITE permission as well
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let mut access_req = FakeSeccompReq::new(libc::SYS_access as i32);
+        access_req
+            .push_arg(path_cstr.as_ptr())
+            .push_arg(libc::F_OK as u64);
+        handle_path_syscall(&access_req, &ruleset).unwrap();
+
+        let mut faccessat_req = FakeSeccompReq::new(libc::SYS_faccessat as i32);
+        faccessat_req
+            .push_arg(libc::AT_FDCWD)
+            .push_arg(path_cstr.as_ptr())
+            .push_arg(libc::F_OK as u64)
+            .push_arg(0u64);
+        handle_path_syscall(&faccessat_req, &ruleset).unwrap();
+
+        let mut faccessat2_req = FakeSeccompReq::new(libc::SYS_faccessat2 as i32);
+        faccessat2_req
+            .push_arg(libc::AT_FDCWD)
+            .push_arg(path_cstr.as_ptr())
+            .push_arg(libc::F_OK as u64)
+            .push_arg(0u64);
+        handle_path_syscall(&faccessat2_req, &ruleset).unwrap();
     }
 
     #[test]
