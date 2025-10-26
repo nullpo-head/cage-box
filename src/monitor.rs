@@ -23,7 +23,7 @@ use nix::NixPath;
 use nix::errno::Errno;
 use nix::fcntl::AtFlags;
 use nix::sys::stat::{FchmodatFlags, Mode, fstat};
-use nix::unistd::{AccessFlags, Gid, Uid, faccessat, fchownat};
+use nix::unistd::{AccessFlags, Gid, Uid, faccessat, fchownat, truncate};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
 use crate::rules::{FdBackedPath, FdBackedPathFlags, Permissions, RuleSet};
@@ -44,6 +44,7 @@ static SYSCALL_TO_MONITOR: &[i32] = &[
     libc::SYS_fchownat as i32,
     libc::SYS_faccessat as i32,
     libc::SYS_faccessat2 as i32,
+    libc::SYS_truncate as i32,
     libc::SYS_stat as i32,
     libc::SYS_newfstatat as i32,
     libc::SYS_utime as i32,
@@ -582,6 +583,23 @@ fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResul
             };
             syscall_wrap(ret)
         }
+        libc::SYS_truncate => {
+            let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
+            if !ruleset.allows_path(&path, Permissions::WRITE) {
+                return Err(SyscallError::Errno(Errno::EPERM));
+            }
+
+            req.validate()?;
+
+            let length = req.arg(1);
+            if length > i64::MAX as u64 {
+                return Err(SyscallError::Errno(Errno::EINVAL));
+            }
+            let length = length as libc::off_t;
+
+            truncate(path.cpath(), length)?;
+            Ok(())
+        }
         libc::SYS_stat => {
             let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
             if !ruleset.allows_path(&path, Permissions::empty()) {
@@ -654,6 +672,7 @@ mod tests {
     use nix::unistd::{Gid, getgid, getgroups};
     use std::ffi::CString;
     use std::fs::{self, File};
+    use std::io::Write;
     use std::mem::MaybeUninit;
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
@@ -1698,6 +1717,39 @@ mod tests {
             .push_arg(libc::F_OK as u64)
             .push_arg(0u64);
         handle_path_syscall(&faccessat2_req, &ruleset).unwrap();
+    }
+
+    #[test]
+    fn truncate_allowed_path_truncates_file() {
+        let mut tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        tmp.as_file_mut().write_all(b"truncate test").unwrap();
+
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_truncate as i32);
+        req.push_arg(path_cstr.as_ptr()).push_arg(5u64);
+
+        handle_path_syscall(&req, &ruleset).unwrap();
+
+        let metadata = fs::metadata(&path).unwrap();
+        assert_eq!(metadata.len(), 5);
+    }
+
+    #[test]
+    fn truncate_denied_returns_eperm() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_truncate as i32);
+        req.push_arg(path_cstr.as_ptr()).push_arg(0u64);
+
+        match handle_path_syscall(&req, &RuleSet::default()) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
     }
 
     #[test]
