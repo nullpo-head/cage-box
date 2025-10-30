@@ -95,6 +95,48 @@ pub fn copy_process_path(pid: u32, remote_addr: u64) -> std::result::Result<Path
     Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
 }
 
+/// Copies a plain-old-data struct from another process's memory.
+///
+/// T must be an AnyBitPattern + Copy so that any bit-pattern is valid and we can
+/// safely materialize it by value from raw bytes.
+pub fn copy_process_struct<T: bytemuck::AnyBitPattern + Copy>(
+    pid: u32,
+    remote_addr: u64,
+) -> std::result::Result<T, PeekError> {
+    use std::mem::{size_of, zeroed};
+    let len = size_of::<T>();
+    if len == 0 {
+        // SAFETY: T is AnyBitPattern, so all bit patterns (including zero) are valid.
+        return Ok(unsafe { zeroed::<T>() });
+    }
+
+    let remote_addr = remote_addr as usize;
+    let mut buf = vec![0u8; len];
+    let mut local = [IoSliceMut::new(&mut buf)];
+    let remote = [RemoteIoVec {
+        base: remote_addr,
+        len,
+    }];
+
+    let nread =
+        process_vm_readv(Pid::from_raw(pid as i32), &mut local, &remote).map_err(|e| match e {
+            Errno::EPERM => {
+                PeekError::Unexpected(anyhow!("permission denied reading from process {}", pid))
+            }
+            Errno::ESRCH => PeekError::SyscallError(Errno::EINVAL),
+            other => PeekError::SyscallError(other),
+        })?;
+
+    if nread < len {
+        // Partial read indicates an invalid user pointer
+        return Err(PeekError::SyscallError(Errno::EFAULT));
+    }
+
+    // SAFETY: T is AnyBitPattern; from_bytes returns &T with correct layout.
+    let val_ref: &T = bytemuck::from_bytes(&buf);
+    Ok(*val_ref)
+}
+
 /// A handle to the target process. It allows to write to the process memory
 /// while guaranteeing the target process is still the original one.
 pub struct ProcessMemory(File);
@@ -261,6 +303,13 @@ mod tests {
     use std::time::Duration;
     use tempfile::NamedTempFile;
 
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, bytemuck::AnyBitPattern)]
+    struct SimpleStruct {
+        a: u32,
+        b: u64,
+    }
+
     #[test]
     fn test_copy_process_string_success() {
         let _ = env_logger::builder().is_test(true).try_init();
@@ -310,6 +359,46 @@ mod tests {
                 "expected UnexpectedError for perm-like error, got: {:?}",
                 other
             ),
+        }
+    }
+
+    #[test]
+    fn test_copy_process_struct_success() {
+        let _ = env_logger::builder().is_test(true).try_init();
+
+        let pid = getpid().as_raw() as u32;
+        let s = SimpleStruct {
+            a: 0x11223344,
+            b: 0x5566778899AABBCC,
+        };
+        let ptr = &s as *const SimpleStruct as u64;
+
+        let got: SimpleStruct = copy_process_struct(pid, ptr).expect("copy struct");
+        assert_eq!(got, s);
+    }
+
+    #[test]
+    fn test_copy_process_struct_fault_address() {
+        let _ = env_logger::builder().is_test(true).try_init();
+
+        let pid = getpid().as_raw() as u32;
+        let res = copy_process_struct::<SimpleStruct>(pid, 1);
+        match res {
+            Err(PeekError::SyscallError(Errno::EFAULT)) => {}
+            other => panic!("expected EFAULT, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_copy_process_struct_nonexistent_pid() {
+        let _ = env_logger::builder().is_test(true).try_init();
+
+        let s = SimpleStruct { a: 1, b: 2 };
+        let ptr = &s as *const SimpleStruct as u64;
+        let res = copy_process_struct::<SimpleStruct>(999_999, ptr);
+        match res {
+            Err(PeekError::SyscallError(Errno::EINVAL)) => {}
+            other => panic!("expected EINVAL, got {other:?}"),
         }
     }
 
