@@ -95,6 +95,52 @@ pub fn copy_process_path(pid: u32, remote_addr: u64) -> std::result::Result<Path
     Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
 }
 
+/// Copies a fixed-size buffer from another process's address space.
+pub fn copy_process_bytes(
+    pid: u32,
+    remote_addr: u64,
+    len: usize,
+) -> std::result::Result<Vec<u8>, PeekError> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut out = vec![0u8; len];
+    let mut total = 0usize;
+    let remote_start = remote_addr as usize;
+
+    while total < len {
+        let base = remote_start
+            .checked_add(total)
+            .ok_or_else(|| PeekError::SyscallError(Errno::EFAULT))?;
+        let mut local = [IoSliceMut::new(&mut out[total..])];
+        let remote = [RemoteIoVec {
+            base,
+            len: len - total,
+        }];
+
+        let nread = process_vm_readv(Pid::from_raw(pid as i32), &mut local, &remote).map_err(
+            |e| match e {
+                Errno::EPERM => {
+                    PeekError::Unexpected(anyhow!("permission denied reading from process {}", pid))
+                }
+                Errno::ESRCH => PeekError::SyscallError(Errno::EINVAL),
+                other => PeekError::SyscallError(other),
+            },
+        )?;
+
+        if nread == 0 {
+            return Err(PeekError::SyscallError(Errno::EFAULT));
+        }
+
+        total = total
+            .checked_add(nread.min(len - total))
+            .ok_or_else(|| PeekError::SyscallError(Errno::EFAULT))?;
+    }
+
+    Ok(out)
+}
+
 /// Copies a plain-old-data struct from another process's memory.
 ///
 /// T must be an AnyBitPattern + Copy so that any bit-pattern is valid and we can
@@ -110,27 +156,7 @@ pub fn copy_process_struct<T: bytemuck::AnyBitPattern + Copy>(
         return Ok(unsafe { zeroed::<T>() });
     }
 
-    let remote_addr = remote_addr as usize;
-    let mut buf = vec![0u8; len];
-    let mut local = [IoSliceMut::new(&mut buf)];
-    let remote = [RemoteIoVec {
-        base: remote_addr,
-        len,
-    }];
-
-    let nread =
-        process_vm_readv(Pid::from_raw(pid as i32), &mut local, &remote).map_err(|e| match e {
-            Errno::EPERM => {
-                PeekError::Unexpected(anyhow!("permission denied reading from process {}", pid))
-            }
-            Errno::ESRCH => PeekError::SyscallError(Errno::EINVAL),
-            other => PeekError::SyscallError(other),
-        })?;
-
-    if nread < len {
-        // Partial read indicates an invalid user pointer
-        return Err(PeekError::SyscallError(Errno::EFAULT));
-    }
+    let buf = copy_process_bytes(pid, remote_addr, len)?;
 
     // SAFETY: T is AnyBitPattern; from_bytes returns &T with correct layout.
     let val_ref: &T = bytemuck::from_bytes(&buf);
@@ -310,6 +336,9 @@ mod tests {
         b: u64,
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, bytemuck::AnyBitPattern)]
+    struct ZeroSized;
+
     #[test]
     fn test_copy_process_string_success() {
         let _ = env_logger::builder().is_test(true).try_init();
@@ -399,6 +428,64 @@ mod tests {
         match res {
             Err(PeekError::SyscallError(Errno::EINVAL)) => {}
             other => panic!("expected EINVAL, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_copy_process_struct_zero_sized() {
+        let pid = getpid().as_raw() as u32;
+        let z = ZeroSized;
+        let ptr = &z as *const ZeroSized as u64;
+
+        let got: ZeroSized = copy_process_struct(pid, ptr).expect("copy zero sized");
+        assert_eq!(got, z);
+    }
+
+    #[test]
+    fn test_copy_process_bytes_success() {
+        let pid = getpid().as_raw() as u32;
+        let data = *b"copy-process-bytes";
+        let ptr = data.as_ptr() as u64;
+
+        let got = copy_process_bytes(pid, ptr, data.len()).expect("copy bytes");
+        assert_eq!(got.as_slice(), &data);
+    }
+
+    #[test]
+    fn test_copy_process_bytes_zero_length() {
+        let pid = getpid().as_raw() as u32;
+        let result = copy_process_bytes(pid, 0, 0).expect("zero length");
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_copy_process_bytes_fault_address() {
+        let pid = getpid().as_raw() as u32;
+        let res = copy_process_bytes(pid, 1, 4);
+        match res {
+            Err(PeekError::SyscallError(Errno::EFAULT)) => {}
+            other => panic!("expected EFAULT, got: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_copy_process_bytes_nonexistent_pid() {
+        let data = *b"copy";
+        let ptr = data.as_ptr() as u64;
+        let res = copy_process_bytes(999_999, ptr, data.len());
+        match res {
+            Err(PeekError::SyscallError(Errno::EINVAL)) => {}
+            other => panic!("expected EINVAL, got: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_copy_process_bytes_address_overflow() {
+        let pid = getpid().as_raw() as u32;
+        let res = copy_process_bytes(pid, u64::MAX - 1, 8);
+        match res {
+            Err(PeekError::SyscallError(Errno::EFAULT)) => {}
+            other => panic!("expected EFAULT due to overflow, got: {:?}", other),
         }
     }
 

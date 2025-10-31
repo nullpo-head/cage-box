@@ -24,12 +24,13 @@ use nix::errno::Errno;
 use nix::fcntl::AtFlags;
 use nix::sys::stat::{FchmodatFlags, Mode, fstat};
 use nix::unistd::{AccessFlags, Gid, Uid, faccessat, fchownat, truncate};
+use std::ffi::CString;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
 use crate::rules::{FdBackedPath, FdBackedPathFlags, Permissions, RuleSet};
 use crate::seccomp::{
-    self, PeekError, ProcessMemory, copy_process_path, copy_process_struct, get_process_cwd,
-    get_process_fd_path, monitor_seccomp_notifications,
+    self, PeekError, ProcessMemory, copy_process_bytes, copy_process_path, copy_process_string,
+    copy_process_struct, get_process_cwd, get_process_fd_path, monitor_seccomp_notifications,
 };
 
 /// Enumeration of syscalls we should monitor, which are not covered by
@@ -47,11 +48,15 @@ static SYSCALL_TO_MONITOR: &[i32] = &[
     libc::SYS_truncate as i32,
     libc::SYS_stat as i32,
     libc::SYS_newfstatat as i32,
+    libc::SYS_setxattr as i32,
     libc::SYS_utime as i32,
     libc::SYS_utimes as i32,
     libc::SYS_futimesat as i32,
     libc::SYS_utimensat as i32,
 ];
+
+/// Maximum extended attribute size from /usr/include/linux/limits.h
+const XATTR_SIZE_LIMIT: usize = 65536;
 
 /// Sets up the seccomp notification filter and returns the notification file
 /// descriptor of the installed filter.
@@ -653,6 +658,42 @@ fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResul
             truncate(path.cpath(), length)?;
             Ok(())
         }
+        libc::SYS_setxattr => {
+            let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
+            if !ruleset.allows_path(&path, Permissions::WRITE) {
+                return Err(SyscallError::Errno(Errno::EPERM));
+            }
+
+            req.validate()?;
+
+            let name_ptr = req.arg(1);
+            if name_ptr == 0 {
+                return Err(SyscallError::Errno(Errno::EFAULT));
+            }
+            let name_bytes = copy_process_string(req.pid(), name_ptr)?;
+            let name = CString::new(name_bytes).map_err(|_| SyscallError::Errno(Errno::EINVAL))?;
+
+            let value_ptr = req.arg(2);
+            let size = req.arg(3) as usize;
+            if size > XATTR_SIZE_LIMIT {
+                return Err(SyscallError::Errno(Errno::E2BIG));
+            }
+
+            let value = copy_process_bytes(req.pid(), value_ptr, size)?;
+            let flags = req.arg(4) as c_int;
+
+            req.validate()?;
+
+            syscall_wrap(unsafe {
+                libc::setxattr(
+                    path.cpath().as_ptr(),
+                    name.as_ptr(),
+                    value.as_ptr() as *const libc::c_void,
+                    size as libc::size_t,
+                    flags,
+                ) as c_long
+            })
+        }
         libc::SYS_stat => {
             let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
             if !ruleset.allows_path(&path, Permissions::empty()) {
@@ -760,6 +801,12 @@ mod tests {
     impl_by_as_u64!(u64, u32, i32, usize);
 
     impl<T> FakeSeccompArg for *const T {
+        fn as_u64(&self) -> u64 {
+            *self as u64
+        }
+    }
+
+    impl<T> FakeSeccompArg for *mut T {
         fn as_u64(&self) -> u64 {
             *self as u64
         }
@@ -2008,6 +2055,125 @@ mod tests {
         match handle_path_syscall(&req, &RuleSet::default()) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn setxattr_allowed_path_sets_attribute() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let name_cstr = CString::new("user.cagebox_test").unwrap();
+        let value = b"sandbox-value";
+
+        let mut req = FakeSeccompReq::new(libc::SYS_setxattr as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg(name_cstr.as_ptr())
+            .push_arg(value.as_ptr())
+            .push_arg(value.len())
+            .push_arg(0);
+
+        match handle_path_syscall(&req, &ruleset) {
+            Ok(()) => {
+                let mut buf = vec![0u8; value.len()];
+                let ret = unsafe {
+                    libc::getxattr(
+                        path_cstr.as_ptr(),
+                        name_cstr.as_ptr(),
+                        buf.as_mut_ptr() as *mut libc::c_void,
+                        buf.len(),
+                    )
+                };
+                assert_eq!(ret, value.len() as libc::ssize_t);
+                assert_eq!(&buf[..ret as usize], value);
+            }
+            other => panic!("unexpected result: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn setxattr_denied_returns_eperm() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let name_cstr = CString::new("user.cagebox_test").unwrap();
+        let value = b"sandbox-value";
+
+        let mut req = FakeSeccompReq::new(libc::SYS_setxattr as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg(name_cstr.as_ptr())
+            .push_arg(value.as_ptr())
+            .push_arg(value.len())
+            .push_arg(0);
+
+        match handle_path_syscall(&req, &RuleSet::default()) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn setxattr_null_name_pointer_returns_efault() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let value = b"sandbox-value";
+
+        let mut req = FakeSeccompReq::new(libc::SYS_setxattr as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg(0)
+            .push_arg(value.as_ptr())
+            .push_arg(value.len())
+            .push_arg(0);
+
+        match handle_path_syscall(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EFAULT),
+            other => panic!("expected EFAULT, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn setxattr_null_value_pointer_returns_efault() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let name_cstr = CString::new("user.cagebox_test").unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_setxattr as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg(name_cstr.as_ptr())
+            .push_arg(0) // null pointer
+            .push_arg(4)
+            .push_arg(0);
+
+        match handle_path_syscall(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EFAULT),
+            other => panic!("expected EFAULT, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn setxattr_exceeds_limit_returns_e2big() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let name_cstr = CString::new("user.cagebox_test").unwrap();
+        let mut value = vec![0u8; super::XATTR_SIZE_LIMIT + 1];
+
+        let mut req = FakeSeccompReq::new(libc::SYS_setxattr as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg(name_cstr.as_ptr())
+            .push_arg(value.as_mut_ptr())
+            .push_arg((super::XATTR_SIZE_LIMIT as u64) + 1)
+            .push_arg(0);
+
+        match handle_path_syscall(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::E2BIG),
+            other => panic!("expected E2BIG, got {:?}", other),
         }
     }
 
