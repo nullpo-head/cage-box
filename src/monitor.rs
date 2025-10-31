@@ -50,6 +50,7 @@ static SYSCALL_TO_MONITOR: &[i32] = &[
     libc::SYS_utime as i32,
     libc::SYS_utimes as i32,
     libc::SYS_futimesat as i32,
+    libc::SYS_utimensat as i32,
 ];
 
 /// Sets up the seccomp notification filter and returns the notification file
@@ -224,6 +225,15 @@ struct TimeValBytes(libc::timeval);
 unsafe impl bytemuck::Zeroable for TimeValBytes {}
 unsafe impl bytemuck::AnyBitPattern for TimeValBytes {}
 
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy)]
+struct TimeSpecBytes(libc::timespec);
+// SAFETY:
+// - timespec is #[repr(C)] with integer fields (time_t, c_long)
+// - Any bit pattern is valid for these integers
+unsafe impl bytemuck::Zeroable for TimeSpecBytes {}
+unsafe impl bytemuck::AnyBitPattern for TimeSpecBytes {}
+
 fn parse_owner_group(owner_raw: u64, group_raw: u64) -> SysResult<(Option<Uid>, Option<Gid>)> {
     let owner = parse_ugid(owner_raw)?.map(Uid::from_raw);
     let group = parse_ugid(group_raw)?.map(Gid::from_raw);
@@ -376,6 +386,49 @@ fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResul
                 ];
                 ts.as_ptr()
             };
+
+            req.validate()?;
+
+            syscall_wrap(unsafe {
+                libc::syscall(
+                    libc::SYS_utimensat,
+                    path.fd().as_raw_fd(),
+                    "\0".as_ptr(),
+                    timespec_ptr,
+                    libc::AT_EMPTY_PATH,
+                )
+            })
+        }
+        libc::SYS_utimensat => {
+            let dirfd = req.arg(0);
+            let mut pathname_ptr = req.arg(1);
+            let times_ptr = req.arg(2);
+            let mut flags = req.arg(3) as c_int;
+
+            let ts: [libc::timespec; 2];
+            let timespec_ptr = if times_ptr == 0 {
+                std::ptr::null()
+            } else {
+                let ts0: TimeSpecBytes = copy_process_struct(req.pid(), times_ptr)?;
+                let ts1: TimeSpecBytes = copy_process_struct(
+                    req.pid(),
+                    times_ptr + std::mem::size_of::<TimeSpecBytes>() as u64,
+                )?;
+                ts = [ts0.0, ts1.0];
+                ts.as_ptr()
+            };
+
+            // pathname_ptr being NULL requires a legacy Linux-specific behavior; the syscall
+            // should operate on the file referred to by dirfd just like AT_EMPTY_PATH.
+            if pathname_ptr == 0 {
+                pathname_ptr = "\0".as_ptr() as u64;
+                flags |= libc::AT_EMPTY_PATH;
+            }
+
+            let path = resolve_path_at_with_flags(req.pid(), dirfd, pathname_ptr, flags as u64)?;
+            if !ruleset.allows_path(&path, Permissions::WRITE) {
+                return Err(SyscallError::Errno(Errno::EPERM));
+            }
 
             req.validate()?;
 
@@ -913,6 +966,212 @@ mod tests {
         assert_eq!(metadata.atime_nsec(), (times[0].tv_usec as i64) * 1000);
         assert_eq!(metadata.mtime(), times[1].tv_sec);
         assert_eq!(metadata.mtime_nsec(), (times[1].tv_usec as i64) * 1000);
+
+        let deny_rule = RuleSet::default();
+        match handle_path_syscall(&req, &deny_rule) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn utimensat_relative_path_updates_times() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("file");
+        File::create(&file_path).unwrap();
+
+        let ruleset = allow_ruleset(vec![file_path.as_path()], Permissions::WRITE);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let rel_cstr = CString::new("file").unwrap();
+        let times = [
+            libc::timespec {
+                tv_sec: 1111,
+                tv_nsec: 222_333_444,
+            },
+            libc::timespec {
+                tv_sec: 5555,
+                tv_nsec: 666_777_888,
+            },
+        ];
+
+        let mut req = FakeSeccompReq::new(libc::SYS_utimensat as i32);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(times.as_ptr())
+            .push_arg(0);
+        handle_path_syscall(&req, &ruleset).unwrap();
+
+        let metadata = fs::metadata(&file_path).unwrap();
+        assert_eq!(metadata.atime(), times[0].tv_sec);
+        assert_eq!(metadata.atime_nsec(), times[0].tv_nsec);
+        assert_eq!(metadata.mtime(), times[1].tv_sec);
+        assert_eq!(metadata.mtime_nsec(), times[1].tv_nsec);
+
+        let deny_rule = RuleSet::default();
+        match handle_path_syscall(&req, &deny_rule) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn utimensat_absolute_path_updates_times() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("abs-file");
+        File::create(&file_path).unwrap();
+
+        let ruleset = allow_ruleset(vec![file_path.as_path()], Permissions::WRITE);
+        let path_cstr = CString::new(file_path.as_os_str().as_bytes()).unwrap();
+        let times = [
+            libc::timespec {
+                tv_sec: 2222,
+                tv_nsec: 333_444_555,
+            },
+            libc::timespec {
+                tv_sec: 7777,
+                tv_nsec: 888_999_111,
+            },
+        ];
+
+        let mut req = FakeSeccompReq::new(libc::SYS_utimensat as i32);
+        req.push_arg(libc::AT_FDCWD)
+            .push_arg(path_cstr.as_ptr())
+            .push_arg(times.as_ptr())
+            .push_arg(0);
+        handle_path_syscall(&req, &ruleset).unwrap();
+
+        let metadata = fs::metadata(&file_path).unwrap();
+        assert_eq!(metadata.atime(), times[0].tv_sec);
+        assert_eq!(metadata.atime_nsec(), times[0].tv_nsec);
+        assert_eq!(metadata.mtime(), times[1].tv_sec);
+        assert_eq!(metadata.mtime_nsec(), times[1].tv_nsec);
+
+        let deny_rule = RuleSet::default();
+        match handle_path_syscall(&req, &deny_rule) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn utimensat_empty_path_updates_times() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
+        let empty = CString::new("").unwrap();
+        let times = [
+            libc::timespec {
+                tv_sec: 2468,
+                tv_nsec: 135_790_246,
+            },
+            libc::timespec {
+                tv_sec: 1357,
+                tv_nsec: 802_468_135,
+            },
+        ];
+
+        let mut req = FakeSeccompReq::new(libc::SYS_utimensat as i32);
+        req.push_arg(tmp.as_file().as_raw_fd())
+            .push_arg(empty.as_ptr())
+            .push_arg(times.as_ptr())
+            .push_arg(libc::AT_EMPTY_PATH);
+        handle_path_syscall(&req, &ruleset).unwrap();
+
+        let metadata = fs::metadata(&path).unwrap();
+        assert_eq!(metadata.atime(), times[0].tv_sec);
+        assert_eq!(metadata.atime_nsec(), times[0].tv_nsec);
+        assert_eq!(metadata.mtime(), times[1].tv_sec);
+        assert_eq!(metadata.mtime_nsec(), times[1].tv_nsec);
+
+        let deny_rule = RuleSet::default();
+        match handle_path_syscall(&req, &deny_rule) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn utimensat_symlink_nofollow_updates_link() {
+        let dir = tempdir().unwrap();
+        let target_path = dir.path().join("target");
+        File::create(&target_path).unwrap();
+        let link_path = dir.path().join("link");
+        symlink(&target_path, &link_path).unwrap();
+
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let rel_cstr = CString::new("link").unwrap();
+        let times = [
+            libc::timespec {
+                tv_sec: 9090,
+                tv_nsec: 101_112_131,
+            },
+            libc::timespec {
+                tv_sec: 8080,
+                tv_nsec: 414_151_617,
+            },
+        ];
+
+        let target_meta_before = fs::metadata(&target_path).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_utimensat as i32);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(times.as_ptr())
+            .push_arg(libc::AT_SYMLINK_NOFOLLOW);
+        handle_path_syscall(&req, &ruleset).unwrap();
+
+        let link_meta = fs::symlink_metadata(&link_path).unwrap();
+        assert_eq!(link_meta.atime(), times[0].tv_sec);
+        assert_eq!(link_meta.atime_nsec(), times[0].tv_nsec);
+        assert_eq!(link_meta.mtime(), times[1].tv_sec);
+        assert_eq!(link_meta.mtime_nsec(), times[1].tv_nsec);
+
+        let target_meta_after = fs::metadata(&target_path).unwrap();
+        assert_eq!(target_meta_after.atime(), target_meta_before.atime());
+        assert_eq!(target_meta_after.atime_nsec(), target_meta_before.atime_nsec());
+        assert_eq!(target_meta_after.mtime(), target_meta_before.mtime());
+        assert_eq!(target_meta_after.mtime_nsec(), target_meta_before.mtime_nsec());
+
+        let deny_rule = RuleSet::default();
+        match handle_path_syscall(&req, &deny_rule) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn utimensat_null_pathname_updates_times() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
+        let times = [
+            libc::timespec {
+                tv_sec: 777,
+                tv_nsec: 888_999_000,
+            },
+            libc::timespec {
+                tv_sec: 123,
+                tv_nsec: 456_789_012,
+            },
+        ];
+
+        let mut req = FakeSeccompReq::new(libc::SYS_utimensat as i32);
+        req.push_arg(tmp.as_file().as_raw_fd())
+            .push_arg(0) // NULL pointer for pathname
+            .push_arg(times.as_ptr())
+            .push_arg(0);
+        handle_path_syscall(&req, &ruleset).unwrap();
+
+        let metadata = fs::metadata(&path).unwrap();
+        assert_eq!(metadata.atime(), times[0].tv_sec);
+        assert_eq!(metadata.atime_nsec(), times[0].tv_nsec);
+        assert_eq!(metadata.mtime(), times[1].tv_sec);
+        assert_eq!(metadata.mtime_nsec(), times[1].tv_nsec);
 
         let deny_rule = RuleSet::default();
         match handle_path_syscall(&req, &deny_rule) {
