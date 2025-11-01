@@ -49,6 +49,7 @@ static SYSCALL_TO_MONITOR: &[i32] = &[
     libc::SYS_stat as i32,
     libc::SYS_newfstatat as i32,
     libc::SYS_setxattr as i32,
+    libc::SYS_lsetxattr as i32,
     libc::SYS_utime as i32,
     libc::SYS_utimes as i32,
     libc::SYS_futimesat as i32,
@@ -693,6 +694,13 @@ fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResul
                     flags,
                 ) as c_long
             })
+        }
+        libc::SYS_lsetxattr => {
+            // lsetxattr is challenging to implement securely without suffering from TOCTOU,
+            // because we don't have such a system call like fsetxattrat. To open symlnks safely,
+            // we want to open it with O_PATH|O_NOFOLLOW, but then we cannot use the fd to
+            // call fsetxattr. So for now, we just deny lsetxattr calls.
+            return Err(SyscallError::Errno(Errno::EOPNOTSUPP));
         }
         libc::SYS_stat => {
             let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
@@ -2174,6 +2182,31 @@ mod tests {
         match handle_path_syscall(&req, &ruleset) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::E2BIG),
             other => panic!("expected E2BIG, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn lsetxattr_should_not_be_implemented() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let name_cstr = CString::new("user.cagebox_test").unwrap();
+        let value = b"sandbox-value";
+
+        let mut req = FakeSeccompReq::new(libc::SYS_lsetxattr as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg(name_cstr.as_ptr())
+            .push_arg(value.as_ptr())
+            .push_arg(value.len())
+            .push_arg(0);
+
+        match handle_path_syscall(&req, &ruleset) {
+            Ok(()) => {
+                panic!("lsetxattr should not be implemented");
+            }
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EOPNOTSUPP),
+            other => panic!("expected EOPNOTSUPP, got {:?}", other),
         }
     }
 
