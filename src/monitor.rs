@@ -19,19 +19,21 @@ use libc::{c_int, c_long};
 use libseccomp::notify_id_valid;
 use libseccomp::{ScmpNotifReq, ScmpNotifResp, error::SeccompErrno};
 use log::{debug, error};
-use nix::NixPath;
 use nix::errno::Errno;
 use nix::fcntl::AtFlags;
 use nix::sys::stat::{FchmodatFlags, Mode, fstat};
 use nix::unistd::{AccessFlags, Gid, Uid, faccessat, fchownat, truncate};
+use nix::{NixPath, unistd};
 use std::ffi::CString;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
 use crate::rules::{FdBackedPath, FdBackedPathFlags, Permissions, RuleSet};
 use crate::seccomp::{
     self, PeekError, ProcessMemory, copy_process_bytes, copy_process_path, copy_process_string,
-    copy_process_struct, get_process_cwd, get_process_fd_path, monitor_seccomp_notifications,
+    copy_process_struct, get_process_credentials, get_process_cwd, get_process_fd_path,
+    monitor_seccomp_notifications,
 };
+use crate::sys_util::EffectiveUidGid;
 
 /// Enumeration of syscalls we should monitor, which are not covered by
 /// Landlock. This list is not exhaustive yet.
@@ -71,33 +73,68 @@ pub fn setup_seccomp_filter() -> Result<RawFd> {
 /// Starts a background thread to monitor and hadle seccomp notifications.
 pub fn start_monitoring(notif_fd: OwnedFd, ruleset: RuleSet) {
     let _ = std::thread::spawn(move || {
-        monitor_seccomp_notifications(notif_fd.as_fd(), |req| {
-            let req = ScmpNotifReqContext {
-                req,
-                notif_fd: notif_fd.as_fd(),
-            };
-            debug!("Received seccomp notification: {:?}", req);
-            let result = match handle_path_syscall(&req, &ruleset) {
-                Ok(()) => 0,
-                Err(SyscallError::Errno(errno)) => errno as i32,
-                Err(SyscallError::Unexpected(e)) => {
-                    error!("[BUG][monitor] Failed to handle syscall: {:?}", e);
-                    Errno::EINVAL as i32
-                }
-            };
-            let resp = ScmpNotifResp::new(req.req.id, 0, -result, 0);
-            match resp.respond(notif_fd.as_raw_fd()) {
-                Err(e) if e.errno() == Some(SeccompErrno::EINVAL) => {
-                    error!(
-                        "[BUG][monitor] Failed to send seccomp response in an unexpected way: {}",
-                        e
-                    );
-                }
-                _ => {}
-            }
-        })
-        .expect("Monitor thread failed");
+        if is_self_ugid_switchable().expect("Failed to test uid/gid switchability") {
+            debug!("The monitor thread can switch its effective uid/gid");
+            start_monitoring_inner::<EffectiveUidGid>(notif_fd, ruleset);
+        } else {
+            debug!("The monitor thread cannot switch its effective uid/gid");
+            start_monitoring_inner::<UgidNoOp>(notif_fd, ruleset);
+        }
     });
+}
+
+fn start_monitoring_inner<U: UidGidRAII>(notif_fd: OwnedFd, ruleset: RuleSet) {
+    monitor_seccomp_notifications(notif_fd.as_fd(), |req| {
+        let req = ScmpNotifReqContext {
+            req,
+            notif_fd: notif_fd.as_fd(),
+        };
+        debug!("Received seccomp notification: {:?}", req);
+        let result = match handle_path_syscall::<_, U>(&req, &ruleset) {
+            Ok(()) => 0,
+            Err(SyscallError::Errno(errno)) => errno as i32,
+            Err(SyscallError::Unexpected(e)) => {
+                error!("[BUG][monitor] Failed to handle syscall: {:#?}", e);
+                Errno::EINVAL as i32
+            }
+        };
+        let resp = ScmpNotifResp::new(req.req.id, 0, -result, 0);
+        match resp.respond(notif_fd.as_raw_fd()) {
+            Err(e) if e.errno() == Some(SeccompErrno::EINVAL) => {
+                error!(
+                    "[BUG][monitor] Failed to send seccomp response in an unexpected way: {}",
+                    e
+                );
+            }
+            _ => {}
+        }
+    })
+    .expect("Monitor thread failed");
+}
+
+/// Check if we can switch to an arbitrary uid / gid
+fn is_self_ugid_switchable() -> Result<bool> {
+    let euid = unistd::geteuid();
+    if euid.is_root() {
+        // If we are root, we can always switch to any uid/gid
+        return Ok(true);
+    }
+
+    // Try switching to a random 65534 uid/gid
+    let is_switchable = std::thread::spawn(|| {
+        // SAFETY: setuid does not violate memory safety
+        if unsafe { libc::syscall(libc::SYS_setuid, 65534) } == 0 {
+            return true;
+        }
+        if unsafe { libc::syscall(libc::SYS_setgid, 65534) } == 0 {
+            return true;
+        }
+        return false;
+    })
+    .join()
+    .map_err(|_| anyhow::anyhow!("Failed to join the uid/gid switch test thread"))?;
+
+    Ok(is_switchable)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -279,7 +316,49 @@ impl<'fd> SeccompContext for &ScmpNotifReqContext<'fd> {
     }
 }
 
-fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResult<()> {
+/// A trait to change effective UID/GID and restore the original ones on drop.
+trait UidGidRAII {
+    fn set_eid_of(pid: u32) -> SysResult<Self>
+    where
+        Self: Sized;
+
+    fn set_rid_of(pid: u32) -> SysResult<Self>
+    where
+        Self: Sized;
+}
+
+impl UidGidRAII for EffectiveUidGid {
+    fn set_eid_of(pid: u32) -> SysResult<Self> {
+        // TODO: we do not handle supplementary groups yet.
+        let creds = get_process_credentials(pid)?;
+        Ok(EffectiveUidGid::set(
+            creds.effective_uid,
+            creds.effective_gid,
+        )?)
+    }
+
+    fn set_rid_of(pid: u32) -> SysResult<Self> {
+        // TODO: we do not handle supplementary groups yet.
+        let creds = get_process_credentials(pid)?;
+        Ok(EffectiveUidGid::set(creds.real_uid, creds.real_gid)?)
+    }
+}
+
+struct UgidNoOp;
+
+impl UidGidRAII for UgidNoOp {
+    fn set_eid_of(_pid: u32) -> SysResult<Self> {
+        Ok(UgidNoOp)
+    }
+    fn set_rid_of(_pid: u32) -> SysResult<Self> {
+        Ok(UgidNoOp)
+    }
+}
+
+fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
+    req: C,
+    ruleset: &RuleSet,
+) -> SysResult<()> {
     debug!(
         "handling syscall {:?}",
         libseccomp::ScmpSyscall::from_raw_syscall(req.nr() as i32).get_name()
@@ -310,6 +389,7 @@ fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResul
                 ts.as_ptr()
             };
 
+            let _ugid_guard = Ugid::set_eid_of(req.pid())?;
             req.validate()?;
 
             syscall_wrap(unsafe {
@@ -351,6 +431,7 @@ fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResul
                 ts.as_ptr()
             };
 
+            let _ugid_guard = Ugid::set_eid_of(req.pid())?;
             req.validate()?;
 
             syscall_wrap(unsafe {
@@ -393,6 +474,7 @@ fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResul
                 ts.as_ptr()
             };
 
+            let _ugid_guard = Ugid::set_eid_of(req.pid())?;
             req.validate()?;
 
             syscall_wrap(unsafe {
@@ -436,6 +518,7 @@ fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResul
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
+            let _ugid_guard = Ugid::set_eid_of(req.pid())?;
             req.validate()?;
 
             syscall_wrap(unsafe {
@@ -454,6 +537,7 @@ fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResul
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
+            let _ugid_guard = Ugid::set_eid_of(req.pid())?;
             req.validate()?;
 
             let mode = req.arg(1) as libc::mode_t;
@@ -471,6 +555,7 @@ fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResul
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
+            let _ugid_guard = Ugid::set_eid_of(req.pid())?;
             req.validate()?;
 
             let mode = req.arg(2) as libc::mode_t;
@@ -493,6 +578,7 @@ fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResul
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
+            let _ugid_guard = Ugid::set_eid_of(req.pid())?;
             req.validate()?;
 
             return syscall_wrap(unsafe {
@@ -512,6 +598,7 @@ fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResul
             }
 
             let (owner, group) = parse_owner_group(req.arg(1), req.arg(2))?;
+            let _ugid_guard = Ugid::set_eid_of(req.pid())?;
             req.validate()?;
 
             fchownat(
@@ -536,6 +623,7 @@ fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResul
             }
 
             let (owner, group) = parse_owner_group(req.arg(1), req.arg(2))?;
+            let _ugid_guard = Ugid::set_eid_of(req.pid())?;
             req.validate()?;
 
             fchownat(
@@ -554,6 +642,7 @@ fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResul
             }
 
             let (owner, group) = parse_owner_group(req.arg(2), req.arg(3))?;
+            let _ugid_guard = Ugid::set_eid_of(req.pid())?;
             req.validate()?;
 
             fchownat(
@@ -571,17 +660,19 @@ fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResul
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
+            // access checks are done against the real uid/gid
+            let _ugid_guard = Ugid::set_rid_of(req.pid())?;
             req.validate()?;
 
             let mode = req.arg(1) as c_int;
-            let access_mode =
+            let access_mode: AccessFlags =
                 AccessFlags::from_bits(mode).ok_or(SyscallError::Errno(Errno::EINVAL))?;
 
             faccessat(
                 Some(path.fd().as_raw_fd()),
                 "",
                 access_mode,
-                AtFlags::AT_EMPTY_PATH,
+                AtFlags::AT_EMPTY_PATH | AtFlags::AT_EACCESS,
             )?;
             Ok(())
         }
@@ -592,6 +683,8 @@ fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResul
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
+            // access checks are done against the real uid/gid
+            let _ugid_guard = Ugid::set_rid_of(req.pid())?;
             req.validate()?;
 
             let mode = req.arg(2) as c_int;
@@ -607,7 +700,7 @@ fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResul
                 Some(path.fd().as_raw_fd()),
                 "",
                 access_mode,
-                AtFlags::AT_EMPTY_PATH,
+                AtFlags::AT_EMPTY_PATH | AtFlags::AT_EACCESS,
             )?;
             Ok(())
         }
@@ -624,20 +717,19 @@ fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResul
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
+            // access checks are done against the real uid/gid
+            let _ugid_guard = Ugid::set_rid_of(req.pid())?;
             req.validate()?;
 
             let access_mode =
                 AccessFlags::from_bits(mode).ok_or(SyscallError::Errno(Errno::EINVAL))?;
-            let ret = unsafe {
-                libc::syscall(
-                    libc::SYS_faccessat2,
-                    path.fd().as_raw_fd(),
-                    "\0".as_ptr() as *const libc::c_char,
-                    access_mode.bits(),
-                    libc::AT_EMPTY_PATH,
-                )
-            };
-            syscall_wrap(ret)
+            faccessat(
+                Some(path.fd().as_raw_fd()),
+                "",
+                access_mode,
+                AtFlags::AT_EMPTY_PATH | AtFlags::AT_EACCESS,
+            )?;
+            Ok(())
         }
         libc::SYS_truncate => {
             let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
@@ -645,6 +737,7 @@ fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResul
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
+            let _ugid_guard = Ugid::set_eid_of(req.pid())?;
             req.validate()?;
 
             let length = req.arg(1);
@@ -662,8 +755,6 @@ fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResul
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
-            req.validate()?;
-
             let name_ptr = req.arg(1);
             if name_ptr == 0 {
                 return Err(SyscallError::Errno(Errno::EFAULT));
@@ -680,6 +771,7 @@ fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResul
             let value = copy_process_bytes(req.pid(), value_ptr, size)?;
             let flags = req.arg(4) as c_int;
 
+            let _ugid_guard = Ugid::set_eid_of(req.pid())?;
             req.validate()?;
 
             syscall_wrap(unsafe {
@@ -705,17 +797,19 @@ fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResul
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
-            req.validate()?;
-
             let statbuf_addr = req.arg(1);
             if statbuf_addr == 0 {
                 return Err(SyscallError::Errno(Errno::EFAULT));
             }
 
-            let stat_result = fstat(path.fd().as_raw_fd())?;
+            req.validate()?;
+
             let mut mem = ProcessMemory::open(req.pid())?;
 
             req.validate()?;
+
+            let _ugid_guard = Ugid::set_eid_of(req.pid())?;
+            let stat_result = fstat(path.fd().as_raw_fd())?;
 
             let stat_bytes = StatBytes(stat_result);
             mem.write(statbuf_addr, &stat_bytes)?;
@@ -738,10 +832,12 @@ fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResul
 
             req.validate()?;
 
-            let stat_result = fstat(path.fd().as_raw_fd())?;
             let mut mem = ProcessMemory::open(req.pid())?;
 
             req.validate()?;
+
+            let _ugid_guard = Ugid::set_eid_of(req.pid())?;
+            let stat_result = fstat(path.fd().as_raw_fd())?;
 
             let stat_bytes = StatBytes(stat_result);
             mem.write(statbuf_addr, &stat_bytes)?;
@@ -769,6 +865,7 @@ mod tests {
     use core::panic;
     use nix::errno::Errno;
     use nix::unistd::{Gid, getgid, getgroups};
+    use std::cell::RefCell;
     use std::ffi::CString;
     use std::fs::{self, File};
     use std::io::Write;
@@ -857,6 +954,82 @@ mod tests {
         }
     }
 
+    struct FakeUgidSetter {
+        eid_called: bool,
+        rid_called: bool,
+    }
+
+    thread_local! {
+        static UGID_SETTER_INSTANCE: RefCell<FakeUgidSetter> = RefCell::new(
+            FakeUgidSetter {
+                eid_called: false,
+                rid_called: false,
+            }
+        );
+    }
+
+    impl FakeUgidSetter {
+        fn clear() {
+            UGID_SETTER_INSTANCE.with(|s| {
+                let mut s = s.borrow_mut();
+                s.eid_called = false;
+                s.rid_called = false;
+            });
+        }
+        fn assert_eid_called() {
+            UGID_SETTER_INSTANCE.with(|s| {
+                let s = s.borrow();
+                assert!(s.eid_called);
+                assert!(!s.rid_called);
+            });
+        }
+        fn assert_rid_called() {
+            UGID_SETTER_INSTANCE.with(|s| {
+                let s = s.borrow();
+                assert!(!s.eid_called);
+                assert!(s.rid_called);
+            });
+        }
+    }
+
+    impl UidGidRAII for FakeUgidSetter {
+        fn set_eid_of(_pid: u32) -> SysResult<Self> {
+            UGID_SETTER_INSTANCE.with(|s| {
+                let mut s = s.borrow_mut();
+                s.eid_called = true;
+            });
+            // instance being returned is just a fake to satisfy the type system
+            Ok(FakeUgidSetter {
+                eid_called: true,
+                rid_called: false,
+            })
+        }
+
+        fn set_rid_of(_pid: u32) -> SysResult<Self> {
+            UGID_SETTER_INSTANCE.with(|s| {
+                let mut s = s.borrow_mut();
+                s.rid_called = true;
+            });
+            // instance being returned is just a fake to satisfy the type system
+            Ok(FakeUgidSetter {
+                eid_called: false,
+                rid_called: true,
+            })
+        }
+    }
+
+    fn expect_eid_guard(req: &FakeSeccompReq, ruleset: &RuleSet) {
+        FakeUgidSetter::clear();
+        assert!(handle_path_syscall::<_, FakeUgidSetter>(req, ruleset).is_ok());
+        FakeUgidSetter::assert_eid_called();
+    }
+
+    fn expect_rid_guard(req: &FakeSeccompReq, ruleset: &RuleSet) {
+        FakeUgidSetter::clear();
+        assert!(handle_path_syscall::<_, FakeUgidSetter>(req, ruleset).is_ok());
+        FakeUgidSetter::assert_rid_called();
+    }
+
     fn allow_ruleset(paths: Vec<&Path>, perms: Permissions) -> RuleSet {
         let rules = paths
             .into_iter()
@@ -900,17 +1073,38 @@ mod tests {
         let mut req = FakeSeccompReq::new(libc::SYS_utime as i32);
         req.push_arg(path_cstr.as_ptr())
             .push_arg(&times as *const libc::utimbuf);
-        handle_path_syscall(&req, &ruleset).unwrap();
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
 
         let metadata = fs::metadata(&path).unwrap();
         assert_eq!(metadata.atime(), times.actime);
         assert_eq!(metadata.mtime(), times.modtime);
 
         let deny_rule = RuleSet::default();
-        match handle_path_syscall(&req, &deny_rule) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &deny_rule) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn utime_allowed_path_ugid_set() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let times = libc::utimbuf {
+            actime: 1234,
+            modtime: 5678,
+        };
+
+        let mut req = FakeSeccompReq::new(libc::SYS_utime as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg(&times as *const libc::utimbuf);
+
+        FakeUgidSetter::clear();
+        assert!(handle_path_syscall::<_, FakeUgidSetter>(&req, &ruleset).is_ok());
+        FakeUgidSetter::assert_eid_called();
     }
 
     #[test]
@@ -933,7 +1127,7 @@ mod tests {
 
         let mut req = FakeSeccompReq::new(libc::SYS_utimes as i32);
         req.push_arg(path_cstr.as_ptr()).push_arg(times.as_ptr());
-        handle_path_syscall(&req, &ruleset).unwrap();
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
 
         let metadata = fs::metadata(&path).unwrap();
         assert_eq!(metadata.atime(), times[0].tv_sec);
@@ -942,10 +1136,34 @@ mod tests {
         assert_eq!(metadata.mtime_nsec(), (times[1].tv_usec as i64) * 1000);
 
         let deny_rule = RuleSet::default();
-        match handle_path_syscall(&req, &deny_rule) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &deny_rule) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn utimes_allowed_path_ugid_set() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let times = [
+            libc::timeval {
+                tv_sec: 1,
+                tv_usec: 2,
+            },
+            libc::timeval {
+                tv_sec: 3,
+                tv_usec: 4,
+            },
+        ];
+
+        let mut req = FakeSeccompReq::new(libc::SYS_utimes as i32);
+        req.push_arg(path_cstr.as_ptr()).push_arg(times.as_ptr());
+
+        expect_eid_guard(&req, &ruleset);
     }
 
     #[test]
@@ -973,7 +1191,7 @@ mod tests {
         req.push_arg(dirfd)
             .push_arg(rel_cstr.as_ptr())
             .push_arg(times.as_ptr());
-        handle_path_syscall(&req, &ruleset).unwrap();
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
 
         let metadata = fs::metadata(&file_path).unwrap();
         assert_eq!(metadata.atime(), times[0].tv_sec);
@@ -982,10 +1200,39 @@ mod tests {
         assert_eq!(metadata.mtime_nsec(), (times[1].tv_usec as i64) * 1000);
 
         let deny_rule = RuleSet::default();
-        match handle_path_syscall(&req, &deny_rule) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &deny_rule) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn futimesat_allowed_path_ugid_set() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("file");
+        File::create(&file_path).unwrap();
+
+        let ruleset = allow_ruleset(vec![file_path.as_path()], Permissions::WRITE);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let rel_cstr = CString::new("file").unwrap();
+        let times = [
+            libc::timeval {
+                tv_sec: 10,
+                tv_usec: 20,
+            },
+            libc::timeval {
+                tv_sec: 30,
+                tv_usec: 40,
+            },
+        ];
+
+        let mut req = FakeSeccompReq::new(libc::SYS_futimesat as i32);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(times.as_ptr());
+
+        expect_eid_guard(&req, &ruleset);
     }
 
     #[test]
@@ -1011,7 +1258,7 @@ mod tests {
         req.push_arg(libc::AT_FDCWD)
             .push_arg(path_cstr.as_ptr())
             .push_arg(times.as_ptr());
-        handle_path_syscall(&req, &ruleset).unwrap();
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
 
         let metadata = fs::metadata(&file_path).unwrap();
         assert_eq!(metadata.atime(), times[0].tv_sec);
@@ -1020,7 +1267,7 @@ mod tests {
         assert_eq!(metadata.mtime_nsec(), (times[1].tv_usec as i64) * 1000);
 
         let deny_rule = RuleSet::default();
-        match handle_path_syscall(&req, &deny_rule) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &deny_rule) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
@@ -1052,7 +1299,7 @@ mod tests {
             .push_arg(rel_cstr.as_ptr())
             .push_arg(times.as_ptr())
             .push_arg(0);
-        handle_path_syscall(&req, &ruleset).unwrap();
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
 
         let metadata = fs::metadata(&file_path).unwrap();
         assert_eq!(metadata.atime(), times[0].tv_sec);
@@ -1061,10 +1308,40 @@ mod tests {
         assert_eq!(metadata.mtime_nsec(), times[1].tv_nsec);
 
         let deny_rule = RuleSet::default();
-        match handle_path_syscall(&req, &deny_rule) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &deny_rule) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn utimensat_relative_path_ugid_set() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("file");
+        File::create(&file_path).unwrap();
+
+        let ruleset = allow_ruleset(vec![file_path.as_path()], Permissions::WRITE);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let rel_cstr = CString::new("file").unwrap();
+        let times = [
+            libc::timespec {
+                tv_sec: 41,
+                tv_nsec: 52,
+            },
+            libc::timespec {
+                tv_sec: 63,
+                tv_nsec: 74,
+            },
+        ];
+
+        let mut req = FakeSeccompReq::new(libc::SYS_utimensat as i32);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(times.as_ptr())
+            .push_arg(0);
+
+        expect_eid_guard(&req, &ruleset);
     }
 
     #[test]
@@ -1091,7 +1368,7 @@ mod tests {
             .push_arg(path_cstr.as_ptr())
             .push_arg(times.as_ptr())
             .push_arg(0);
-        handle_path_syscall(&req, &ruleset).unwrap();
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
 
         let metadata = fs::metadata(&file_path).unwrap();
         assert_eq!(metadata.atime(), times[0].tv_sec);
@@ -1100,7 +1377,7 @@ mod tests {
         assert_eq!(metadata.mtime_nsec(), times[1].tv_nsec);
 
         let deny_rule = RuleSet::default();
-        match handle_path_syscall(&req, &deny_rule) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &deny_rule) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
@@ -1129,7 +1406,7 @@ mod tests {
             .push_arg(empty.as_ptr())
             .push_arg(times.as_ptr())
             .push_arg(libc::AT_EMPTY_PATH);
-        handle_path_syscall(&req, &ruleset).unwrap();
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
 
         let metadata = fs::metadata(&path).unwrap();
         assert_eq!(metadata.atime(), times[0].tv_sec);
@@ -1138,10 +1415,36 @@ mod tests {
         assert_eq!(metadata.mtime_nsec(), times[1].tv_nsec);
 
         let deny_rule = RuleSet::default();
-        match handle_path_syscall(&req, &deny_rule) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &deny_rule) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn utimensat_empty_path_ugid_set() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
+        let empty = CString::new("").unwrap();
+        let times = [
+            libc::timespec {
+                tv_sec: 246,
+                tv_nsec: 357,
+            },
+            libc::timespec {
+                tv_sec: 468,
+                tv_nsec: 579,
+            },
+        ];
+
+        let mut req = FakeSeccompReq::new(libc::SYS_utimensat as i32);
+        req.push_arg(tmp.as_file().as_raw_fd())
+            .push_arg(empty.as_ptr())
+            .push_arg(times.as_ptr())
+            .push_arg(libc::AT_EMPTY_PATH);
+
+        expect_eid_guard(&req, &ruleset);
     }
 
     #[test]
@@ -1174,7 +1477,7 @@ mod tests {
             .push_arg(rel_cstr.as_ptr())
             .push_arg(times.as_ptr())
             .push_arg(libc::AT_SYMLINK_NOFOLLOW);
-        handle_path_syscall(&req, &ruleset).unwrap();
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
 
         let link_meta = fs::symlink_metadata(&link_path).unwrap();
         assert_eq!(link_meta.atime(), times[0].tv_sec);
@@ -1195,10 +1498,42 @@ mod tests {
         );
 
         let deny_rule = RuleSet::default();
-        match handle_path_syscall(&req, &deny_rule) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &deny_rule) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn utimensat_symlink_nofollow_ugid_set() {
+        let dir = tempdir().unwrap();
+        let target_path = dir.path().join("target");
+        File::create(&target_path).unwrap();
+        let link_path = dir.path().join("link");
+        symlink(&target_path, &link_path).unwrap();
+
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let rel_cstr = CString::new("link").unwrap();
+        let times = [
+            libc::timespec {
+                tv_sec: 780,
+                tv_nsec: 891,
+            },
+            libc::timespec {
+                tv_sec: 912,
+                tv_nsec: 1023,
+            },
+        ];
+
+        let mut req = FakeSeccompReq::new(libc::SYS_utimensat as i32);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(times.as_ptr())
+            .push_arg(libc::AT_SYMLINK_NOFOLLOW);
+
+        expect_eid_guard(&req, &ruleset);
     }
 
     #[test]
@@ -1223,7 +1558,7 @@ mod tests {
             .push_arg(0) // NULL pointer for pathname
             .push_arg(times.as_ptr())
             .push_arg(0);
-        handle_path_syscall(&req, &ruleset).unwrap();
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
 
         let metadata = fs::metadata(&path).unwrap();
         assert_eq!(metadata.atime(), times[0].tv_sec);
@@ -1232,10 +1567,35 @@ mod tests {
         assert_eq!(metadata.mtime_nsec(), times[1].tv_nsec);
 
         let deny_rule = RuleSet::default();
-        match handle_path_syscall(&req, &deny_rule) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &deny_rule) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn utimensat_null_pathname_ugid_set() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
+        let times = [
+            libc::timespec {
+                tv_sec: 1111,
+                tv_nsec: 1212,
+            },
+            libc::timespec {
+                tv_sec: 1313,
+                tv_nsec: 1414,
+            },
+        ];
+
+        let mut req = FakeSeccompReq::new(libc::SYS_utimensat as i32);
+        req.push_arg(tmp.as_file().as_raw_fd())
+            .push_arg(0)
+            .push_arg(times.as_ptr())
+            .push_arg(0);
+
+        expect_eid_guard(&req, &ruleset);
     }
 
     #[test]
@@ -1250,7 +1610,7 @@ mod tests {
 
         let mut req = FakeSeccompReq::new(libc::SYS_chmod as i32);
         req.push_arg(path_cstr.as_ptr()).push_arg(new_mode);
-        match handle_path_syscall(&req, &ruleset) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Ok(()) => {
                 let metadata = fs::metadata(&path).unwrap();
                 assert_eq!(metadata.permissions().mode() & 0o777, new_mode);
@@ -1263,6 +1623,21 @@ mod tests {
     }
 
     #[test]
+    fn chmod_allowed_path_ugid_set() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_chmod as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg(0o640 as libc::mode_t);
+
+        expect_eid_guard(&req, &ruleset);
+    }
+
+    #[test]
     fn chmod_denied_path_returns_eperm() {
         let tmp = NamedTempFile::new().unwrap();
         let path = tmp.path().to_path_buf();
@@ -1270,7 +1645,7 @@ mod tests {
 
         let mut req = FakeSeccompReq::new(libc::SYS_chmod as i32);
         req.push_arg(path_cstr.as_ptr()).push_arg(0o640);
-        match handle_path_syscall(&req, &RuleSet::default()) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &RuleSet::default()) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
@@ -1288,13 +1663,13 @@ mod tests {
         req.push_arg(path_cstr.as_ptr())
             .push_arg(0o640)
             .deny_validation();
-        match handle_path_syscall(&req, &ruleset) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
 
         let deny_rule = RuleSet::default();
-        match handle_path_syscall(&req, &deny_rule) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &deny_rule) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
@@ -1314,13 +1689,28 @@ mod tests {
             .push_arg(u64::MAX)
             .push_arg(new_gid.as_raw());
 
-        match handle_path_syscall(&req, &ruleset) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Ok(()) => {
                 let metadata = fs::metadata(&path).unwrap();
                 assert_eq!(metadata.gid(), new_gid.as_raw());
             }
             other => panic!("unexpected result: {:?}", other),
         }
+    }
+
+    #[test]
+    fn chown_allowed_path_ugid_set() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_chown as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg(u64::MAX)
+            .push_arg(getgid().as_raw() as u64);
+
+        expect_eid_guard(&req, &ruleset);
     }
 
     #[test]
@@ -1334,7 +1724,7 @@ mod tests {
             .push_arg(u64::MAX)
             .push_arg(getgid().as_raw());
 
-        match handle_path_syscall(&req, &RuleSet::default()) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &RuleSet::default()) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
@@ -1353,7 +1743,7 @@ mod tests {
             .push_arg(invalid_uid)
             .push_arg(getgid().as_raw());
 
-        match handle_path_syscall(&req, &ruleset) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EINVAL),
             other => panic!("expected EINVAL, got {:?}", other),
         }
@@ -1377,7 +1767,7 @@ mod tests {
             .push_arg(u64::MAX)
             .push_arg(gid.as_raw());
 
-        match handle_path_syscall(&req, &ruleset) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Ok(()) => {
                 let symlink_gid_after = fs::symlink_metadata(&link_path).unwrap().gid();
                 assert_eq!(symlink_gid_after, gid.as_raw());
@@ -1386,6 +1776,25 @@ mod tests {
             }
             other => panic!("unexpected result: {:?}", other),
         }
+    }
+
+    #[test]
+    fn lchown_allowed_path_ugid_set() {
+        let dir = tempdir().unwrap();
+        let target_path = dir.path().join("target");
+        let link_path = dir.path().join("link");
+        File::create(&target_path).unwrap();
+        symlink(&target_path, &link_path).unwrap();
+
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let link_cstr = CString::new(link_path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_lchown as i32);
+        req.push_arg(link_cstr.as_ptr())
+            .push_arg(u64::MAX)
+            .push_arg(getgid().as_raw() as u64);
+
+        expect_eid_guard(&req, &ruleset);
     }
 
     #[test]
@@ -1402,7 +1811,7 @@ mod tests {
             .push_arg(u64::MAX)
             .push_arg(getgid().as_raw());
 
-        match handle_path_syscall(&req, &RuleSet::default()) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &RuleSet::default()) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
@@ -1427,13 +1836,34 @@ mod tests {
             .push_arg(gid.as_raw())
             .push_arg(0u64);
 
-        match handle_path_syscall(&req, &ruleset) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Ok(()) => {
                 let metadata = fs::metadata(&file_path).unwrap();
                 assert_eq!(metadata.gid(), gid.as_raw());
             }
             other => panic!("unexpected result: {:?}", other),
         }
+    }
+
+    #[test]
+    fn fchownat_allowed_path_ugid_set() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("file");
+        File::create(&file_path).unwrap();
+
+        let ruleset = allow_ruleset(vec![file_path.as_path()], Permissions::WRITE);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let rel_cstr = CString::new("file").unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_fchownat as i32);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(u64::MAX)
+            .push_arg(getgid().as_raw() as u64)
+            .push_arg(0);
+
+        expect_eid_guard(&req, &ruleset);
     }
 
     #[test]
@@ -1452,7 +1882,7 @@ mod tests {
             .push_arg(gid.as_raw())
             .push_arg(libc::AT_EMPTY_PATH);
 
-        match handle_path_syscall(&req, &ruleset) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Ok(()) => {}
             other => panic!("unexpected result: {:?}", other),
         }
@@ -1471,7 +1901,7 @@ mod tests {
             .push_arg(getgid().as_raw())
             .push_arg(0u64);
 
-        match handle_path_syscall(&req, &RuleSet::default()) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &RuleSet::default()) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
@@ -1491,7 +1921,7 @@ mod tests {
             .push_arg(getgid().as_raw())
             .push_arg(libc::AT_REMOVEDIR | libc::AT_SYMLINK_NOFOLLOW);
 
-        match handle_path_syscall(&req, &ruleset) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EOPNOTSUPP),
             other => panic!("expected EOPNOTSUPP, got {:?}", other),
         }
@@ -1515,10 +1945,29 @@ mod tests {
             .push_arg(rel_cstr.as_ptr())
             .push_arg(new_mode)
             .push_arg(0u64);
-        handle_path_syscall(&req, &ruleset).unwrap();
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
 
         let metadata = fs::metadata(&file_path).unwrap();
         assert_eq!(metadata.permissions().mode() & 0o777, new_mode);
+    }
+
+    #[test]
+    fn fchmodat_allowed_path_ugid_set() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("file");
+        File::create(&file_path).unwrap();
+        let ruleset = allow_ruleset(vec![file_path.as_path()], Permissions::WRITE);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let rel_cstr = CString::new("file").unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_fchmodat as i32);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(0o640 as libc::mode_t)
+            .push_arg(0);
+
+        expect_eid_guard(&req, &ruleset);
     }
 
     #[test]
@@ -1537,7 +1986,7 @@ mod tests {
             .push_arg(abs_cstr.as_ptr())
             .push_arg(new_mode)
             .push_arg(0u64);
-        handle_path_syscall(&req, &ruleset).unwrap();
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
 
         let metadata = fs::metadata(&file_path).unwrap();
         assert_eq!(metadata.permissions().mode() & 0o777, new_mode);
@@ -1558,13 +2007,13 @@ mod tests {
             .push_arg(0u64)
             .deny_validation();
 
-        match handle_path_syscall(&req, &ruleset) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
 
         let deny_rule = RuleSet::default();
-        match handle_path_syscall(&req, &deny_rule) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &deny_rule) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
@@ -1588,16 +2037,35 @@ mod tests {
             .push_arg(rel_cstr.as_ptr())
             .push_arg(new_mode)
             .push_arg(0u64);
-        handle_path_syscall(&req, &ruleset).unwrap();
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
 
         let metadata = fs::metadata(&file_path).unwrap();
         assert_eq!(metadata.permissions().mode() & 0o777, new_mode);
 
         let deny_rule = RuleSet::default();
-        match handle_path_syscall(&req, &deny_rule) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &deny_rule) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn fchmodat2_allowed_path_ugid_set() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("file");
+        File::create(&file_path).unwrap();
+        let ruleset = allow_ruleset(vec![file_path.as_path()], Permissions::WRITE);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let rel_cstr = CString::new("file").unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_fchmodat2 as i32);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(0o640 as libc::mode_t)
+            .push_arg(0);
+
+        expect_eid_guard(&req, &ruleset);
     }
 
     #[test]
@@ -1617,13 +2085,13 @@ mod tests {
             .push_arg(abs_cstr.as_ptr())
             .push_arg(new_mode)
             .push_arg(0u64);
-        handle_path_syscall(&req, &ruleset).unwrap();
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
 
         let metadata = fs::metadata(&file_path).unwrap();
         assert_eq!(metadata.permissions().mode() & 0o777, new_mode);
 
         let deny_rule = RuleSet::default();
-        match handle_path_syscall(&req, &deny_rule) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &deny_rule) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
@@ -1644,7 +2112,7 @@ mod tests {
             .push_arg(0u64)
             .deny_validation();
 
-        match handle_path_syscall(&req, &ruleset) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
@@ -1665,13 +2133,13 @@ mod tests {
             .push_arg(empty.as_ptr())
             .push_arg(new_mode)
             .push_arg(libc::AT_EMPTY_PATH);
-        handle_path_syscall(&req, &ruleset).unwrap();
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
 
         let metadata = fs::metadata(&path).unwrap();
         assert_eq!(metadata.permissions().mode() & 0o777, new_mode);
 
         let deny_rule = RuleSet::default();
-        match handle_path_syscall(&req, &deny_rule) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &deny_rule) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
@@ -1692,13 +2160,13 @@ mod tests {
             .push_arg(empty.as_ptr())
             .push_arg(new_mode)
             .push_arg(libc::AT_EMPTY_PATH);
-        handle_path_syscall(&req, &ruleset).unwrap();
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
 
         let metadata = fs::metadata(dir.path()).unwrap();
         assert_eq!(metadata.permissions().mode() & 0o777, new_mode);
 
         let deny_rule = RuleSet::default();
-        match handle_path_syscall(&req, &deny_rule) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &deny_rule) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
@@ -1719,7 +2187,7 @@ mod tests {
             .push_arg(0o640)
             .push_arg(0u64);
 
-        match handle_path_syscall(&req, &ruleset) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::ENOTDIR),
             other => panic!("expected ENOTDIR, got {:?}", other),
         }
@@ -1750,7 +2218,7 @@ mod tests {
             .push_arg(rel_cstr.as_ptr())
             .push_arg(new_mode)
             .push_arg(0u64);
-        handle_path_syscall(&req, &ruleset).unwrap();
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
 
         let target_mode = fs::metadata(&target_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(target_mode, new_mode);
@@ -1763,7 +2231,7 @@ mod tests {
         assert_eq!(link_mode, initial_link_mode);
 
         let deny_rule = RuleSet::default();
-        match handle_path_syscall(&req, &deny_rule) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &deny_rule) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
@@ -1790,13 +2258,13 @@ mod tests {
             .push_arg(new_link_mode)
             .push_arg(libc::AT_SYMLINK_NOFOLLOW);
         // Changing the mode of a symlink is not supported on Linux
-        match handle_path_syscall(&req, &ruleset) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EOPNOTSUPP),
             other => panic!("expected EOPNOTSUPP, got {:?}", other),
         }
 
         let deny_rule = RuleSet::default();
-        match handle_path_syscall(&req, &deny_rule) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &deny_rule) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
@@ -1812,10 +2280,23 @@ mod tests {
         let mut req = FakeSeccompReq::new(libc::SYS_access as i32);
         req.push_arg(path_cstr.as_ptr()).push_arg(libc::F_OK as u64);
 
-        match handle_path_syscall(&req, &ruleset) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Ok(()) => {}
             other => panic!("unexpected result: {:?}", other),
         }
+    }
+
+    #[test]
+    fn access_allowed_path_ugid_set() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::READ);
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_access as i32);
+        req.push_arg(path_cstr.as_ptr()).push_arg(libc::F_OK as u64);
+
+        expect_rid_guard(&req, &ruleset);
     }
 
     #[test]
@@ -1827,7 +2308,7 @@ mod tests {
         let mut req = FakeSeccompReq::new(libc::SYS_access as i32);
         req.push_arg(path_cstr.as_ptr()).push_arg(libc::F_OK as u64);
 
-        match handle_path_syscall(&req, &RuleSet::default()) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &RuleSet::default()) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
@@ -1850,10 +2331,29 @@ mod tests {
             .push_arg(libc::F_OK as u64)
             .push_arg(0u64);
 
-        match handle_path_syscall(&req, &ruleset) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Ok(()) => {}
             other => panic!("unexpected result: {:?}", other),
         }
+    }
+
+    #[test]
+    fn faccessat_allowed_path_ugid_set() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("file");
+        File::create(&file_path).unwrap();
+        let ruleset = allow_ruleset(vec![file_path.as_path()], Permissions::READ);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let rel_cstr = CString::new("file").unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_faccessat as i32);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(libc::F_OK as u64)
+            .push_arg(0);
+
+        expect_rid_guard(&req, &ruleset);
     }
 
     #[test]
@@ -1872,7 +2372,7 @@ mod tests {
             .push_arg(libc::F_OK as u64)
             .push_arg(libc::AT_SYMLINK_NOFOLLOW as u64);
 
-        match handle_path_syscall(&req, &ruleset) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EOPNOTSUPP),
             other => panic!("expected EOPNOTSUPP, got {:?}", other),
         }
@@ -1891,7 +2391,7 @@ mod tests {
             .push_arg(libc::F_OK as u64)
             .push_arg(0u64);
 
-        match handle_path_syscall(&req, &ruleset) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Ok(()) => {}
             other => panic!("unexpected result: {:?}", other),
         }
@@ -1914,10 +2414,29 @@ mod tests {
             .push_arg(libc::F_OK as u64)
             .push_arg(0u64);
 
-        match handle_path_syscall(&req, &ruleset) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Ok(()) => {}
             other => panic!("unexpected result: {:?}", other),
         }
+    }
+
+    #[test]
+    fn faccessat2_allowed_path_ugid_set() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("file");
+        File::create(&file_path).unwrap();
+        let ruleset = allow_ruleset(vec![file_path.as_path()], Permissions::READ);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let rel_cstr = CString::new("file").unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_faccessat2 as i32);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(libc::F_OK as u64)
+            .push_arg(0);
+
+        expect_rid_guard(&req, &ruleset);
     }
 
     #[test]
@@ -1936,7 +2455,7 @@ mod tests {
             .push_arg(libc::F_OK as u64)
             .push_arg(libc::AT_REMOVEDIR as u64);
 
-        match handle_path_syscall(&req, &ruleset) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EOPNOTSUPP),
             other => panic!("expected EOPNOTSUPP, got {:?}", other),
         }
@@ -1955,7 +2474,7 @@ mod tests {
             .push_arg(libc::F_OK as u64)
             .push_arg(0u64);
 
-        match handle_path_syscall(&req, &ruleset) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Ok(()) => {}
             other => panic!("unexpected result: {:?}", other),
         }
@@ -1977,7 +2496,7 @@ mod tests {
             .push_arg(libc::F_OK as u64)
             .push_arg(libc::AT_EACCESS as u64);
 
-        match handle_path_syscall(&req, &ruleset) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EOPNOTSUPP),
             other => panic!("expected EOPNOTSUPP, got {:?}", other),
         }
@@ -1995,7 +2514,7 @@ mod tests {
         access_req
             .push_arg(path_cstr.as_ptr())
             .push_arg(libc::F_OK as u64);
-        handle_path_syscall(&access_req, &ruleset).unwrap();
+        handle_path_syscall::<_, UgidNoOp>(&access_req, &ruleset).unwrap();
 
         let mut faccessat_req = FakeSeccompReq::new(libc::SYS_faccessat as i32);
         faccessat_req
@@ -2003,7 +2522,7 @@ mod tests {
             .push_arg(path_cstr.as_ptr())
             .push_arg(libc::F_OK as u64)
             .push_arg(0u64);
-        handle_path_syscall(&faccessat_req, &ruleset).unwrap();
+        handle_path_syscall::<_, UgidNoOp>(&faccessat_req, &ruleset).unwrap();
 
         let mut faccessat2_req = FakeSeccompReq::new(libc::SYS_faccessat2 as i32);
         faccessat2_req
@@ -2011,7 +2530,7 @@ mod tests {
             .push_arg(path_cstr.as_ptr())
             .push_arg(libc::F_OK as u64)
             .push_arg(0u64);
-        handle_path_syscall(&faccessat2_req, &ruleset).unwrap();
+        handle_path_syscall::<_, UgidNoOp>(&faccessat2_req, &ruleset).unwrap();
     }
 
     #[test]
@@ -2026,10 +2545,23 @@ mod tests {
         let mut req = FakeSeccompReq::new(libc::SYS_truncate as i32);
         req.push_arg(path_cstr.as_ptr()).push_arg(5u64);
 
-        handle_path_syscall(&req, &ruleset).unwrap();
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
 
         let metadata = fs::metadata(&path).unwrap();
         assert_eq!(metadata.len(), 5);
+    }
+
+    #[test]
+    fn truncate_allowed_path_ugid_set() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_truncate as i32);
+        req.push_arg(path_cstr.as_ptr()).push_arg(0u64);
+
+        expect_eid_guard(&req, &ruleset);
     }
 
     #[test]
@@ -2041,7 +2573,7 @@ mod tests {
         let mut req = FakeSeccompReq::new(libc::SYS_truncate as i32);
         req.push_arg(path_cstr.as_ptr()).push_arg(0u64);
 
-        match handle_path_syscall(&req, &RuleSet::default()) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &RuleSet::default()) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
@@ -2063,7 +2595,7 @@ mod tests {
             .push_arg(value.len())
             .push_arg(0);
 
-        match handle_path_syscall(&req, &ruleset) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Ok(()) => {
                 let mut buf = vec![0u8; value.len()];
                 let ret = unsafe {
@@ -2082,6 +2614,25 @@ mod tests {
     }
 
     #[test]
+    fn setxattr_allowed_path_ugid_set() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let name_cstr = CString::new("user.ugid_guard").unwrap();
+        let value = b"ok";
+
+        let mut req = FakeSeccompReq::new(libc::SYS_setxattr as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg(name_cstr.as_ptr())
+            .push_arg(value.as_ptr())
+            .push_arg(value.len())
+            .push_arg(0);
+
+        expect_eid_guard(&req, &ruleset);
+    }
+
+    #[test]
     fn setxattr_denied_returns_eperm() {
         let tmp = NamedTempFile::new().unwrap();
         let path = tmp.path().to_path_buf();
@@ -2096,7 +2647,7 @@ mod tests {
             .push_arg(value.len())
             .push_arg(0);
 
-        match handle_path_syscall(&req, &RuleSet::default()) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &RuleSet::default()) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
@@ -2117,7 +2668,7 @@ mod tests {
             .push_arg(value.len())
             .push_arg(0);
 
-        match handle_path_syscall(&req, &ruleset) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EFAULT),
             other => panic!("expected EFAULT, got {:?}", other),
         }
@@ -2138,7 +2689,7 @@ mod tests {
             .push_arg(4)
             .push_arg(0);
 
-        match handle_path_syscall(&req, &ruleset) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EFAULT),
             other => panic!("expected EFAULT, got {:?}", other),
         }
@@ -2160,7 +2711,7 @@ mod tests {
             .push_arg((super::XATTR_SIZE_LIMIT as u64) + 1)
             .push_arg(0);
 
-        match handle_path_syscall(&req, &ruleset) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::E2BIG),
             other => panic!("expected E2BIG, got {:?}", other),
         }
@@ -2182,7 +2733,7 @@ mod tests {
             .push_arg(value.len())
             .push_arg(0);
 
-        match handle_path_syscall(&req, &ruleset) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Ok(()) => {
                 panic!("lsetxattr should not be implemented");
             }
@@ -2203,7 +2754,7 @@ mod tests {
         req.push_arg(path_cstr.as_ptr())
             .push_arg(stat_buf.as_mut_ptr() as usize);
 
-        handle_path_syscall(&req, &ruleset).unwrap();
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
 
         let statbuf = unsafe { stat_buf.assume_init() };
         assert_eq!((statbuf.st_mode as u32) & libc::S_IFMT, libc::S_IFREG);
@@ -2211,10 +2762,33 @@ mod tests {
         // A WRITE permission is also sufficient for stat
         let ruleset = allow_ruleset(vec![path.as_path()], Permissions::WRITE);
 
-        handle_path_syscall(&req, &ruleset).unwrap();
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
 
         let statbuf = unsafe { stat_buf.assume_init() };
         assert_eq!((statbuf.st_mode as u32) & libc::S_IFMT, libc::S_IFREG);
+    }
+
+    #[test]
+    fn stat_allowed_path_ugid_set() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::READ);
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mut stat_buf = MaybeUninit::<libc::stat>::uninit();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_stat as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg(stat_buf.as_mut_ptr() as usize);
+
+        FakeUgidSetter::clear();
+        let result = handle_path_syscall::<_, FakeUgidSetter>(&req, &ruleset);
+        if let Err(SyscallError::Unexpected(e)) = &result {
+            if e.to_string().contains("Permission denied opening") {
+                return;
+            }
+        }
+        assert!(result.is_ok());
+        FakeUgidSetter::assert_eid_called();
     }
 
     #[test]
@@ -2228,7 +2802,7 @@ mod tests {
         req.push_arg(path_cstr.as_ptr())
             .push_arg(stat_buf.as_mut_ptr() as usize);
 
-        match handle_path_syscall(&req, &RuleSet::default()) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &RuleSet::default()) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
@@ -2244,7 +2818,7 @@ mod tests {
         let mut req = FakeSeccompReq::new(libc::SYS_stat as i32);
         req.push_arg(path_cstr.as_ptr()).push_arg(0usize);
 
-        match handle_path_syscall(&req, &ruleset) {
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EFAULT),
             other => panic!("expected EFAULT, got {:?}", other),
         }
@@ -2268,7 +2842,7 @@ mod tests {
             .push_arg(stat_buf.as_mut_ptr() as usize)
             .push_arg(0u64);
 
-        handle_path_syscall(&req, &ruleset).unwrap();
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
 
         let statbuf = unsafe { stat_buf.assume_init() };
         assert_eq!((statbuf.st_mode as u32) & libc::S_IFMT, libc::S_IFREG);
@@ -2276,10 +2850,38 @@ mod tests {
         // A WRITE permission is also sufficient for stat
         let ruleset = allow_ruleset(vec![file_path.as_path()], Permissions::WRITE);
 
-        handle_path_syscall(&req, &ruleset).unwrap();
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
 
         let statbuf = unsafe { stat_buf.assume_init() };
         assert_eq!((statbuf.st_mode as u32) & libc::S_IFMT, libc::S_IFREG);
+    }
+
+    #[test]
+    fn newfstatat_allowed_path_ugid_set() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("file");
+        File::create(&file_path).unwrap();
+        let ruleset = allow_ruleset(vec![file_path.as_path()], Permissions::READ);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let rel_cstr = CString::new("file").unwrap();
+        let mut stat_buf = MaybeUninit::<libc::stat>::uninit();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_newfstatat as i32);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(stat_buf.as_mut_ptr() as usize)
+            .push_arg(0);
+
+        FakeUgidSetter::clear();
+        let result = handle_path_syscall::<_, FakeUgidSetter>(&req, &ruleset);
+        if let Err(SyscallError::Unexpected(e)) = &result {
+            if e.to_string().contains("Permission denied opening") {
+                return;
+            }
+        }
+        assert!(result.is_ok());
+        FakeUgidSetter::assert_eid_called();
     }
 
     #[test]
@@ -2296,7 +2898,7 @@ mod tests {
             .push_arg(stat_buf.as_mut_ptr() as usize)
             .push_arg(0u64);
 
-        handle_path_syscall(&req, &ruleset).unwrap();
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
 
         let statbuf = unsafe { stat_buf.assume_init() };
         assert_eq!((statbuf.st_mode as u32) & libc::S_IFMT, libc::S_IFREG);

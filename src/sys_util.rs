@@ -102,6 +102,86 @@ pub fn create_unix_socketpair() -> Result<(UnixSocket, UnixSocket)> {
     Ok((UnixSocket { fd: a }, UnixSocket { fd: b }))
 }
 
+/// RAII structure to change effective UID/GID and restore the original ones on drop.
+pub struct EffectiveUidGid {
+    original_uid: u32,
+    original_gid: u32,
+    euid: u32,
+    egid: u32,
+}
+
+impl EffectiveUidGid {
+    pub fn set(euid: u32, egid: u32) -> Result<Self> {
+        let original_uid = unistd::geteuid().as_raw();
+        let original_gid = unistd::getegid().as_raw();
+        let euid = euid;
+        let egid = egid;
+
+        // Since libc and nix wrappers of sete[ug]id change IDs of all threads in
+        // the process, use the syscalls to avoid affecting other threads.
+        if egid != original_gid {
+            unsafe {
+                // SAFETY: setresgid does not violate any memory safety
+                if libc::syscall(libc::SYS_setresgid, -1, egid, -1) != 0 {
+                    bail!(
+                        "failed to setresgid to {} due to {}",
+                        egid,
+                        nix::errno::Errno::last()
+                    );
+                }
+            }
+        }
+        if euid != original_uid {
+            unsafe {
+                // SAFETY: setresuid does not violate any memory safety
+                if libc::syscall(libc::SYS_setresuid, -1, euid, -1) != 0 {
+                    bail!(
+                        "failed to setresuid to {} due to {}",
+                        euid,
+                        nix::errno::Errno::last()
+                    );
+                }
+            }
+        }
+
+        Ok(Self {
+            original_uid,
+            original_gid,
+            euid,
+            egid,
+        })
+    }
+}
+
+impl Drop for EffectiveUidGid {
+    fn drop(&mut self) {
+        if self.euid != self.original_uid {
+            unsafe {
+                // SAFETY: setresuid does not violate any memory safety
+                if libc::syscall(libc::SYS_setresuid, -1, self.original_uid, -1) != 0 {
+                    panic!(
+                        "[cage-box] panic: failed to restore original uid {} due to {}",
+                        self.original_uid,
+                        nix::errno::Errno::last()
+                    );
+                }
+            }
+        }
+        if self.egid != self.original_gid {
+            unsafe {
+                // SAFETY: setresgid does not violate any memory safety
+                if libc::syscall(libc::SYS_setresgid, -1, self.original_gid, -1) != 0 {
+                    panic!(
+                        "[cage-box] panic: failed to restore original gid {} due to {}",
+                        self.original_gid,
+                        nix::errno::Errno::last()
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

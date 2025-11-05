@@ -227,6 +227,89 @@ pub fn get_process_fd_path(pid: u32, fd: RawFd) -> PathBuf {
     PathBuf::from(format!("/proc/{}/fd/{}", pid, fd))
 }
 
+/// Credentials for a process reported by `/proc/<pid>/status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessCredentials {
+    pub real_uid: u32,
+    pub effective_uid: u32,
+    pub saved_uid: u32,
+    pub real_gid: u32,
+    pub effective_gid: u32,
+    pub saved_gid: u32,
+}
+
+pub fn get_process_credentials(pid: u32) -> std::result::Result<ProcessCredentials, PeekError> {
+    let status_path = format!("/proc/{}/status", pid);
+    let status = match std::fs::read_to_string(&status_path) {
+        Ok(s) => s,
+        Err(e) => match e.kind() {
+            std::io::ErrorKind::NotFound => return Err(PeekError::SyscallError(Errno::EINVAL)),
+            std::io::ErrorKind::PermissionDenied => {
+                return Err(PeekError::Unexpected(anyhow!(
+                    "Permission denied reading {}",
+                    status_path
+                )));
+            }
+            _ => {
+                return Err(PeekError::Unexpected(
+                    anyhow!(e).context(format!("Reading {} failed", status_path)),
+                ));
+            }
+        },
+    };
+
+    let mut uids: Option<(u32, u32, u32)> = None;
+    let mut gids: Option<(u32, u32, u32)> = None;
+
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let (real, effective, saved) = parse_ids(rest, "uid")?;
+            uids = Some((real, effective, saved));
+        } else if let Some(rest) = line.strip_prefix("Gid:") {
+            let (real, effective, saved) = parse_ids(rest, "gid")?;
+            gids = Some((real, effective, saved));
+        }
+
+        if uids.is_some() && gids.is_some() {
+            break;
+        }
+    }
+
+    let (real_uid, effective_uid, saved_uid) =
+        uids.with_context(|| format!("Uid entry missing in {}", status_path))?;
+    let (real_gid, effective_gid, saved_gid) =
+        gids.with_context(|| format!("Gid entry missing in {}", status_path))?;
+
+    Ok(ProcessCredentials {
+        real_uid,
+        effective_uid,
+        saved_uid,
+        real_gid,
+        effective_gid,
+        saved_gid,
+    })
+}
+
+fn parse_ids(line: &str, kind: &str) -> Result<(u32, u32, u32)> {
+    let mut fields = line.split_whitespace();
+    let real = fields
+        .next()
+        .with_context(|| format!("missing real {} in status entry", kind))?
+        .parse::<u32>()
+        .with_context(|| format!("failed to parse real {} from status entry", kind))?;
+    let effective = fields
+        .next()
+        .with_context(|| format!("missing effective {} in status entry", kind))?
+        .parse::<u32>()
+        .with_context(|| format!("failed to parse effective {} from status entry", kind))?;
+    let saved = fields
+        .next()
+        .with_context(|| format!("missing saved {} in status entry", kind))?
+        .parse::<u32>()
+        .with_context(|| format!("failed to parse saved {} from status entry", kind))?;
+    Ok((real, effective, saved))
+}
+
 /// Sets up a seccomp filter that notifies on the specified syscalls.  Returns
 /// the notification file descriptor of the installed filter.  You can handle
 /// notifications by calling `monitor_seccomp_notifications` with the returned
@@ -317,9 +400,9 @@ mod tests {
     use crate::sys_util::create_unix_socketpair;
     use libseccomp::ScmpNotifResp;
     use log::{debug, error};
-    use nix::libc;
     use nix::sys::signal;
     use nix::unistd::{ForkResult, fork, getpid};
+    use nix::{libc, unistd};
     use std::ffi::CString;
     use std::fs::File;
     use std::os::fd::AsFd;
@@ -661,6 +744,28 @@ mod tests {
             Err(_) => {
                 panic!("Fork failed");
             }
+        }
+    }
+
+    #[test]
+    fn process_credentials_match_self() {
+        let pid = std::process::id();
+        let creds = get_process_credentials(pid).unwrap();
+
+        assert_eq!(creds.real_uid, unistd::getuid().as_raw());
+        assert_eq!(creds.effective_uid, unistd::geteuid().as_raw());
+        assert_eq!(creds.saved_uid, unistd::getresuid().unwrap().saved.as_raw());
+        assert_eq!(creds.real_gid, unistd::getgid().as_raw());
+        assert_eq!(creds.effective_gid, unistd::getegid().as_raw());
+        assert_eq!(creds.saved_gid, unistd::getresgid().unwrap().saved.as_raw());
+    }
+
+    #[test]
+    fn process_credentials_nonexistent_pid() {
+        let res = get_process_credentials(999_999);
+        match res {
+            Err(PeekError::SyscallError(Errno::EINVAL)) => {}
+            other => panic!("expected EINVAL for nonexistent pid, got: {:?}", other),
         }
     }
 }
