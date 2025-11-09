@@ -17,6 +17,7 @@ use crate::rules::Permissions;
 use anyhow::{Result, bail};
 use clap::Parser;
 use clap_verbosity_flag::{InfoLevel, Verbosity};
+use std::path::PathBuf;
 use std::str::FromStr;
 
 #[derive(Debug, Clone)]
@@ -67,6 +68,15 @@ pub struct Cli {
         value_parser = clap::value_parser!(AllowedPath)
     )]
     pub allow: Vec<AllowedPath>,
+
+    #[arg(
+        long = "rule-file",
+        short = 'r',
+        value_name = "FILE",
+        help = "Load allow rules from a cbx file",
+        value_parser = clap::value_parser!(PathBuf)
+    )]
+    pub rule_file: Option<PathBuf>,
 
     #[arg(name = "COMMAND", help = "The command to execute in the sandbox")]
     pub command: String,

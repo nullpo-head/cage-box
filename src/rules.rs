@@ -115,7 +115,7 @@ pub enum Rule {
     Allow(Permissions, std::path::PathBuf),
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuleSet {
     pub rules: Vec<Rule>,
 }
@@ -168,6 +168,11 @@ impl PathResolver for SystemResolver {
     }
 }
 
+const CONST_HOME: &str = "home";
+const CONST_SYSBINS: &str = "system_bins";
+const CONST_SYSLIBS: &str = "system_libs";
+pub const PATH_CONSTANTS: [&str; 3] = [CONST_HOME, CONST_SYSBINS, CONST_SYSLIBS];
+
 pub fn expand_path(path: &str, resolver: &dyn PathResolver) -> Result<Vec<PathBuf>> {
     let path_obj = Path::new(path);
     let mut components = path_obj.components();
@@ -195,9 +200,9 @@ pub fn expand_path(path: &str, resolver: &dyn PathResolver) -> Result<Vec<PathBu
                 } else if first_part.starts_with("%") {
                     let var = &first_part[1..];
                     let resolved = match var {
-                        "home" => resolver.home_dir().map_or(vec![], |p| vec![p]),
-                        "system_bins" => resolver.system_bins(),
-                        "system_libs" => resolver.system_libs(),
+                        CONST_HOME => resolver.home_dir().map_or(vec![], |p| vec![p]),
+                        CONST_SYSBINS => resolver.system_bins(),
+                        CONST_SYSLIBS => resolver.system_libs(),
                         _ => return Err(anyhow!("Unknown variable: %{}", var)),
                     };
                     if resolved.is_empty() {

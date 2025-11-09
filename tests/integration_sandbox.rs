@@ -15,6 +15,8 @@
  **/
 use std::fs::File;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -180,5 +182,89 @@ fn integration_allow_chmod_succeeds() {
             "expected chmod success, got stderr: {}",
             stderr
         );
+    });
+}
+
+#[test]
+fn integration_rule_file_chmod_sequence() {
+    run_with_timeout(Duration::from_secs(5), || {
+        let bin = bin_path();
+
+        let dir = tempdir().expect("create tempdir");
+        let file_a = dir.path().join("allowed_a.txt");
+        let file_b = dir.path().join("allowed_b.txt");
+        let file_c = dir.path().join("denied.txt");
+
+        File::create(&file_a).expect("create file_a");
+        File::create(&file_b).expect("create file_b");
+        File::create(&file_c).expect("create file_c");
+
+        let rule_path = dir.path().join("rules.cbx");
+        let mut rule_file = File::create(&rule_path).expect("create rule file");
+        writeln!(rule_file, "allow rx %system_bins").unwrap();
+        writeln!(rule_file, "allow r %system_libs").unwrap();
+        writeln!(rule_file, "allow w \"{}\"", file_a.display()).unwrap();
+        writeln!(rule_file, "allow w \"{}\"", file_b.display()).unwrap();
+
+        let run_chmod = |mode: &str, path: &Path| {
+            Command::new(&bin)
+                .args(&[
+                    "--verbose",
+                    "--rule-file",
+                    rule_path.to_str().unwrap(),
+                    "--",
+                    "/bin/chmod",
+                    mode,
+                    path.to_str().unwrap(),
+                ])
+                .output()
+                .expect("failed to run cage-box chmod")
+        };
+
+        let out_a = run_chmod("0777", &file_a);
+        assert!(
+            out_a.status.success(),
+            "expected chmod to succeed for allowed file: {}",
+            String::from_utf8_lossy(&out_a.stderr)
+        );
+
+        let out_b = run_chmod("0777", &file_b);
+        assert!(
+            out_b.status.success(),
+            "expected chmod to succeed for second allowed file: {}",
+            String::from_utf8_lossy(&out_b.stderr)
+        );
+
+        let out_c = run_chmod("0777", &file_c);
+        assert!(
+            !out_c.status.success(),
+            "expected chmod to fail for denied file"
+        );
+        let stderr = String::from_utf8_lossy(&out_c.stderr);
+        assert!(
+            stderr.contains("Operation not permitted"),
+            "expected permission error, got: {}",
+            stderr
+        );
+
+        let mode_a = std::fs::metadata(&file_a)
+            .expect("metadata for file_a")
+            .permissions()
+            .mode()
+            & 0o777;
+        let mode_b = std::fs::metadata(&file_b)
+            .expect("metadata for file_b")
+            .permissions()
+            .mode()
+            & 0o777;
+        let mode_c = std::fs::metadata(&file_c)
+            .expect("metadata for file_c")
+            .permissions()
+            .mode()
+            & 0o777;
+
+        assert_eq!(mode_a, 0o777, "file_a should be chmod 0777");
+        assert_eq!(mode_b, 0o777, "file_b should be chmod 0777");
+        assert_ne!(mode_c, 0o777, "file_c should remain unchanged");
     });
 }

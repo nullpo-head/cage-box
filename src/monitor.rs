@@ -1184,9 +1184,15 @@ mod tests {
 
         let target_meta_after = fs::metadata(&target_path).unwrap();
         assert_eq!(target_meta_after.atime(), target_meta_before.atime());
-        assert_eq!(target_meta_after.atime_nsec(), target_meta_before.atime_nsec());
+        assert_eq!(
+            target_meta_after.atime_nsec(),
+            target_meta_before.atime_nsec()
+        );
         assert_eq!(target_meta_after.mtime(), target_meta_before.mtime());
-        assert_eq!(target_meta_after.mtime_nsec(), target_meta_before.mtime_nsec());
+        assert_eq!(
+            target_meta_after.mtime_nsec(),
+            target_meta_before.mtime_nsec()
+        );
 
         let deny_rule = RuleSet::default();
         match handle_path_syscall(&req, &deny_rule) {

@@ -28,12 +28,14 @@ use std::{
 mod cli;
 mod landlock;
 mod monitor;
+mod rule_language;
 mod rules;
 mod seccomp;
 mod sys_util;
 
 use crate::cli::Cli;
 use crate::monitor::{setup_seccomp_filter, start_monitoring};
+use crate::rule_language::load_rule_file;
 use crate::rules::{Rule, RuleSet, SystemResolver};
 use crate::sys_util::create_unix_socketpair;
 
@@ -45,11 +47,26 @@ fn main() -> Result<()> {
         .init();
 
     info!("Allowed paths: {:?}", args.allow);
+    if args.rule_file.is_some() {
+        info!("Rule files: {:?}", args.rule_file);
+    }
     info!("Command: {:?}", args.command);
     debug!("Parsed arguments: {:?}", args);
 
     let resolver = SystemResolver;
     let mut ruleset = RuleSet::default();
+
+    if let Some(rule_path) = args.rule_file {
+        let parsed_rules = load_rule_file(&rule_path, &resolver)
+            .with_context(|| format!("Failed to load rule file {}", rule_path.display()))?;
+        info!(
+            "Loaded {} rules from {}",
+            parsed_rules.rules.len(),
+            rule_path.display()
+        );
+        ruleset.rules.extend(parsed_rules.rules);
+    }
+
     for allowed_path in args.allow {
         let rules_vec = Rule::allow_from_path(allowed_path.perms, &allowed_path.path, &resolver)?;
         ruleset.rules.extend(rules_vec);
