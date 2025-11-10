@@ -474,11 +474,8 @@ fn handle_path_syscall<C: SeccompContext>(req: C, ruleset: &RuleSet) -> SysResul
             req.validate()?;
 
             let mode = req.arg(2) as libc::mode_t;
-            let flags = req.arg(3);
-            if flags != 0 {
-                // The kernel fchmodtat does not support any flags other than 0
-                return Err(SyscallError::Errno(Errno::EOPNOTSUPP));
-            }
+            // Note: the kernel fchmodat does not recognize any flags, which are
+            // emulated by glibc
             return Ok(nix::sys::stat::fchmodat(
                 Some(dirfd as RawFd),
                 path.cpath(),
@@ -1538,28 +1535,6 @@ mod tests {
 
         let metadata = fs::metadata(&file_path).unwrap();
         assert_eq!(metadata.permissions().mode() & 0o777, new_mode);
-    }
-
-    #[test]
-    fn fchmodat_non_zero_flags_returns_enosys() {
-        let dir = tempdir().unwrap();
-        let file_path = dir.path().join("file");
-        File::create(&file_path).unwrap();
-
-        let ruleset = allow_ruleset(vec![file_path.as_path()], Permissions::WRITE);
-        let dir_file = File::open(dir.path()).unwrap();
-        let dirfd = dir_file.as_raw_fd();
-        let rel_cstr = CString::new("file").unwrap();
-
-        let mut req = FakeSeccompReq::new(libc::SYS_fchmodat as i32);
-        req.push_arg(dirfd)
-            .push_arg(rel_cstr.as_ptr())
-            .push_arg(0o640u64)
-            .push_arg(libc::AT_SYMLINK_NOFOLLOW);
-        match handle_path_syscall(&req, &ruleset) {
-            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EOPNOTSUPP),
-            other => panic!("expected ENOSYS, got {:?}", other),
-        }
     }
 
     #[test]
