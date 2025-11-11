@@ -26,6 +26,7 @@ use nix::unistd::{AccessFlags, Gid, Uid, faccessat, fchownat, truncate};
 use nix::{NixPath, unistd};
 use std::ffi::CString;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::path::PathBuf;
 
 use crate::rules::{FdBackedPath, FdBackedPathFlags, Permissions, RuleSet};
 use crate::seccomp::{
@@ -178,6 +179,10 @@ fn resolve_path_at(pid: u32, dirfd: u64, pathname_ptr: u64) -> SysResult<FdBacke
     resolve_path_at_with_flags(pid, dirfd, pathname_ptr, 0)
 }
 
+// Internal custom AT flags
+/// Do the behavior of "\0" + AT_EMPTY_PATH regardless of pathname_ptr value.
+const FORCE_AT_EMPTY_PATH : c_int = -0x10000 | libc::AT_EMPTY_PATH;
+
 fn resolve_path_at_with_flags(
     pid: u32,
     dirfd: u64,
@@ -187,8 +192,8 @@ fn resolve_path_at_with_flags(
     let flags = flags as c_int;
     // To be precise, AT_NO_AUTOMOUNT should be supported only by stat family,
     // but for simplicity, we just allow it for all f*at syscalls.
-    let allowed = AtFlags::AT_SYMLINK_NOFOLLOW | AtFlags::AT_EMPTY_PATH | AtFlags::AT_NO_AUTOMOUNT;
-    if (flags & !allowed.bits() as c_int) != 0 {
+    let allowed = libc::AT_SYMLINK_NOFOLLOW | libc::AT_EMPTY_PATH | libc::AT_NO_AUTOMOUNT | FORCE_AT_EMPTY_PATH;
+    if (flags & !allowed) != 0 {
         return Err(SyscallError::Errno(Errno::EOPNOTSUPP));
     }
     let open_flags = if (flags & libc::AT_SYMLINK_NOFOLLOW) != 0 {
@@ -197,8 +202,13 @@ fn resolve_path_at_with_flags(
         FdBackedPathFlags::NONE
     };
 
-    let path_buf = copy_process_path(pid, pathname_ptr)
-        .with_context(|| "[monitor] Failed to read path string from the target")?;
+    let path_buf;
+    if flags & FORCE_AT_EMPTY_PATH != 0 {
+        path_buf = PathBuf::new();
+    } else {
+        path_buf = copy_process_path(pid, pathname_ptr)
+            .with_context(|| "[monitor] Failed to read path string from the target")?;
+    }
     if path_buf.is_absolute() {
         return Ok(FdBackedPath::open(&path_buf, open_flags)?);
     }
@@ -489,7 +499,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
         }
         libc::SYS_utimensat => {
             let dirfd = req.arg(0);
-            let mut pathname_ptr = req.arg(1);
+            let pathname_ptr = req.arg(1);
             let times_ptr = req.arg(2);
             let mut flags = req.arg(3) as c_int;
 
@@ -509,8 +519,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             // pathname_ptr being NULL requires a legacy Linux-specific behavior; the syscall
             // should operate on the file referred to by dirfd just like AT_EMPTY_PATH.
             if pathname_ptr == 0 {
-                pathname_ptr = "\0".as_ptr() as u64;
-                flags |= libc::AT_EMPTY_PATH;
+                flags |= FORCE_AT_EMPTY_PATH;
             }
 
             let path = resolve_path_at_with_flags(req.pid(), dirfd, pathname_ptr, flags as u64)?;
