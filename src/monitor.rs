@@ -163,7 +163,7 @@ impl From<anyhow::Error> for SyscallError {
     fn from(e: anyhow::Error) -> Self {
         match e.downcast_ref::<PeekError>() {
             Some(PeekError::SyscallError(errno)) => SyscallError::Errno(errno.clone()),
-            Some(PeekError::Unexpected(_)) => SyscallError::from(e),
+            Some(PeekError::Unexpected(_)) => SyscallError::Unexpected(e),
             None => SyscallError::Unexpected(e),
         }
     }
