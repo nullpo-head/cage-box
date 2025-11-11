@@ -35,6 +35,8 @@ pub enum PeekError {
     /// (e.g., invalid user pointer EFAULT/EINVAL, permission EACCES/EPERM).
     #[error("Syscall error: {0}")]
     SyscallError(Errno),
+    #[error("Cannot read or write the memory of pid {0}")]
+    ProcessMemoryDenied(u32),
     /// Unrecoverable internal error that likely indicates a bug or unexpected environment.
     #[error(transparent)]
     Unexpected(#[from] anyhow::Error),
@@ -65,10 +67,7 @@ pub fn copy_process_string(pid: u32, remote_addr: u64) -> std::result::Result<Ve
 
         let nread = process_vm_readv(Pid::from_raw(pid as i32), &mut local, &remote).map_err(
             |e| match e {
-                Errno::EPERM => {
-                    // This shouldn't happen since we are the parent of pid
-                    PeekError::Unexpected(anyhow!("permission denied reading from process {}", pid))
-                }
+                Errno::EPERM => PeekError::ProcessMemoryDenied(pid),
                 // ESRCH means the process doesn't exist. Let the caller stop syscall handling with EINVAL.
                 Errno::ESRCH => PeekError::SyscallError(Errno::EINVAL),
                 _ => PeekError::SyscallError(e),
@@ -121,9 +120,7 @@ pub fn copy_process_bytes(
 
         let nread = process_vm_readv(Pid::from_raw(pid as i32), &mut local, &remote).map_err(
             |e| match e {
-                Errno::EPERM => {
-                    PeekError::Unexpected(anyhow!("permission denied reading from process {}", pid))
-                }
+                Errno::EPERM => PeekError::ProcessMemoryDenied(pid),
                 Errno::ESRCH => PeekError::SyscallError(Errno::EINVAL),
                 other => PeekError::SyscallError(other),
             },
@@ -177,10 +174,7 @@ impl ProcessMemory {
             .open(&path)
             .map_err(|e| match e.kind() {
                 std::io::ErrorKind::NotFound => PeekError::SyscallError(Errno::EINVAL),
-                std::io::ErrorKind::PermissionDenied => {
-                    // This shouldn't happen since we are the parent of pid
-                    PeekError::Unexpected(anyhow!("Permission denied opening {}", path))
-                }
+                std::io::ErrorKind::PermissionDenied => PeekError::ProcessMemoryDenied(pid),
                 _ => PeekError::Unexpected(anyhow!(e).context(format!("Opening {} failed", path))),
             })?;
         Ok(ProcessMemory(file))
@@ -466,9 +460,9 @@ mod tests {
         // Address value shouldn't matter if permission is denied early by kernel
         let res = copy_process_string(1, 1);
         match res {
-            Err(PeekError::Unexpected(_)) => {}
+            Err(PeekError::ProcessMemoryDenied(_)) => {}
             other => panic!(
-                "expected UnexpectedError for perm-like error, got: {:?}",
+                "expected ProcessMemoryDenied for perm-like error, got: {:?}",
                 other
             ),
         }

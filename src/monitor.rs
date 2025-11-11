@@ -18,15 +18,17 @@ use bytemuck::NoUninit;
 use libc::{c_int, c_long};
 use libseccomp::notify_id_valid;
 use libseccomp::{ScmpNotifReq, ScmpNotifResp, error::SeccompErrno};
-use log::{debug, error};
+use log::{debug, error, warn};
 use nix::errno::Errno;
 use nix::fcntl::AtFlags;
 use nix::sys::stat::{FchmodatFlags, Mode, fstat};
 use nix::unistd::{AccessFlags, Gid, Uid, faccessat, fchownat, truncate};
 use nix::{NixPath, unistd};
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use crate::rules::{FdBackedPath, FdBackedPathFlags, Permissions, RuleSet};
 use crate::seccomp::{
@@ -85,6 +87,7 @@ pub fn start_monitoring(notif_fd: OwnedFd, ruleset: RuleSet) {
 }
 
 fn start_monitoring_inner<U: UidGidRAII>(notif_fd: OwnedFd, ruleset: RuleSet) {
+    let memory_warning_shown = Mutex::new(HashSet::<u32>::new());
     monitor_seccomp_notifications(notif_fd.as_fd(), |req| {
         let req = ScmpNotifReqContext {
             req,
@@ -94,6 +97,14 @@ fn start_monitoring_inner<U: UidGidRAII>(notif_fd: OwnedFd, ruleset: RuleSet) {
         let result = match handle_path_syscall::<_, U>(&req, &ruleset) {
             Ok(()) => 0,
             Err(SyscallError::Errno(errno)) => errno as i32,
+            Err(SyscallError::ProcessMemoryDenied(pid)) => {
+                let mut memory_warning_shown = memory_warning_shown.lock().expect("Failed to acquire a mutex for memory_warning_shown");
+                if !memory_warning_shown.contains(&pid) {
+                    warn!("Cannot access memory of {pid}. Some system calls Landlock does not cover would be unconditionally denied. (e.g. chmod, chown, fstat). Possibly because the process called prctl(PR_SET_DUMPABLE, 0).");
+                    memory_warning_shown.insert(pid);
+                }
+                Errno::EPERM as i32
+            },
             Err(SyscallError::Unexpected(e)) => {
                 error!("[BUG][monitor] Failed to handle syscall: {:#?}", e);
                 Errno::EINVAL as i32
@@ -143,6 +154,9 @@ enum SyscallError {
     /// Expected runtime error to be returned as an errno
     #[error("Syscall error: {0}")]
     Errno(Errno),
+    /// Expected runtime error to be returned as an errno
+    #[error("Cannot access the memory of pid {0}")]
+    ProcessMemoryDenied(u32),
     /// Unrecoverable internal error that likely indicates a bug or unexpected environment.
     #[error(transparent)]
     Unexpected(anyhow::Error),
@@ -154,6 +168,7 @@ impl From<PeekError> for SyscallError {
     fn from(e: PeekError) -> Self {
         match e {
             PeekError::SyscallError(errno) => SyscallError::Errno(errno),
+            PeekError::ProcessMemoryDenied(pid) => SyscallError::ProcessMemoryDenied(pid),
             PeekError::Unexpected(err) => SyscallError::Unexpected(err),
         }
     }
@@ -163,6 +178,7 @@ impl From<anyhow::Error> for SyscallError {
     fn from(e: anyhow::Error) -> Self {
         match e.downcast_ref::<PeekError>() {
             Some(PeekError::SyscallError(errno)) => SyscallError::Errno(errno.clone()),
+            Some(PeekError::ProcessMemoryDenied(pid)) => SyscallError::ProcessMemoryDenied(*pid),
             Some(PeekError::Unexpected(_)) => SyscallError::Unexpected(e),
             None => SyscallError::Unexpected(e),
         }
@@ -181,7 +197,7 @@ fn resolve_path_at(pid: u32, dirfd: u64, pathname_ptr: u64) -> SysResult<FdBacke
 
 // Internal custom AT flags
 /// Do the behavior of "\0" + AT_EMPTY_PATH regardless of pathname_ptr value.
-const FORCE_AT_EMPTY_PATH : c_int = -0x10000 | libc::AT_EMPTY_PATH;
+const FORCE_AT_EMPTY_PATH: c_int = -0x10000 | libc::AT_EMPTY_PATH;
 
 fn resolve_path_at_with_flags(
     pid: u32,
@@ -192,7 +208,10 @@ fn resolve_path_at_with_flags(
     let flags = flags as c_int;
     // To be precise, AT_NO_AUTOMOUNT should be supported only by stat family,
     // but for simplicity, we just allow it for all f*at syscalls.
-    let allowed = libc::AT_SYMLINK_NOFOLLOW | libc::AT_EMPTY_PATH | libc::AT_NO_AUTOMOUNT | FORCE_AT_EMPTY_PATH;
+    let allowed = libc::AT_SYMLINK_NOFOLLOW
+        | libc::AT_EMPTY_PATH
+        | libc::AT_NO_AUTOMOUNT
+        | FORCE_AT_EMPTY_PATH;
     if (flags & !allowed) != 0 {
         return Err(SyscallError::Errno(Errno::EOPNOTSUPP));
     }
