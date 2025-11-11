@@ -105,7 +105,7 @@ impl FdBackedPath {
         self.cpath.get().expect("CPath not resolved")
     }
 
-    pub fn fd(&self) -> BorrowedFd {
+    pub fn fd(&self) -> BorrowedFd<'_> {
         self.fd.as_fd()
     }
 }
