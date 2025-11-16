@@ -222,7 +222,7 @@ fn resolve_path_at_with_flags(
     };
 
     let path_buf;
-    if flags & FORCE_AT_EMPTY_PATH != 0 {
+    if flags & FORCE_AT_EMPTY_PATH == FORCE_AT_EMPTY_PATH {
         path_buf = PathBuf::new();
     } else {
         path_buf = copy_process_path(pid, pathname_ptr)
