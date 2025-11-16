@@ -227,9 +227,12 @@ fn resolve_path_at_with_flags(
     } else {
         path_buf = copy_process_path(pid, pathname_ptr)
             .with_context(|| "[monitor] Failed to read path string from the target")?;
-    }
-    if path_buf.is_absolute() {
-        return Ok(FdBackedPath::open(&path_buf, open_flags)?);
+        if path_buf.is_empty() && (flags & libc::AT_EMPTY_PATH) == 0 {
+            return Err(SyscallError::Errno(Errno::EINVAL));
+        }
+        if path_buf.is_absolute() {
+            return Ok(FdBackedPath::open(&path_buf, open_flags)?);
+        }
     }
 
     let dir_path = if dirfd as i32 == libc::AT_FDCWD {
@@ -2201,7 +2204,7 @@ mod tests {
     }
 
     #[test]
-    fn fchmodat2_empty_path_without_flag_returns_enotdir() {
+    fn fchmodat2_empty_path_without_flag_returns_einval() {
         let tmp = NamedTempFile::new().unwrap();
         let path = tmp.path().to_path_buf();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -2216,7 +2219,7 @@ mod tests {
             .push_arg(0u64);
 
         match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
-            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::ENOTDIR),
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EINVAL),
             other => panic!("expected ENOTDIR, got {:?}", other),
         }
     }
