@@ -241,7 +241,7 @@ fn resolve_path_at_with_flags(
     // Follow the behavior of f*at syscalls: If AT_EMPTY_PATH is set and
     // pathname is empty, open the directory referred to by dirfd as the path.
     if (flags & libc::AT_EMPTY_PATH != 0) && path_buf.is_empty() {
-        let dir_path = if (flags & libc::AT_SYMLINK_NOFOLLOW) != 0 {
+        let dir_path = if open_flags.contains(FdBackedPathFlags::SYMLINKS_NO_FOLLOW) {
             // If AT_SYMLINK_NOFOLLOW is set, we *should* follow the /proc/<PID>/fd/<dirfd> symlink
             // to open the actual directory, instead of the magic symlink itself.
             std::fs::read_link(&dir_path).map_err(|e| {
