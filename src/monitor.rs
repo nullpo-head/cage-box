@@ -212,22 +212,22 @@ fn resolve_path_at_with_flags(
         | libc::AT_EMPTY_PATH
         | libc::AT_NO_AUTOMOUNT
         | FORCE_AT_EMPTY_PATH;
-    if (flags & !allowed) != 0 {
+    if contains_any_bits(flags, !allowed) {
         return Err(SyscallError::Errno(Errno::EOPNOTSUPP));
     }
-    let open_flags = if (flags & libc::AT_SYMLINK_NOFOLLOW) != 0 {
+    let open_flags = if contains_all_bits(flags, libc::AT_SYMLINK_NOFOLLOW) {
         FdBackedPathFlags::SYMLINKS_NO_FOLLOW
     } else {
         FdBackedPathFlags::NONE
     };
 
     let path_buf;
-    if flags & FORCE_AT_EMPTY_PATH == FORCE_AT_EMPTY_PATH {
+    if contains_all_bits(flags, FORCE_AT_EMPTY_PATH) {
         path_buf = PathBuf::new();
     } else {
         path_buf = copy_process_path(pid, pathname_ptr)
             .with_context(|| "[monitor] Failed to read path string from the target")?;
-        if path_buf.is_empty() && (flags & libc::AT_EMPTY_PATH) == 0 {
+        if path_buf.is_empty() && !contains_all_bits(flags, libc::AT_EMPTY_PATH) {
             return Err(SyscallError::Errno(Errno::EINVAL));
         }
         if path_buf.is_absolute() {
@@ -243,7 +243,7 @@ fn resolve_path_at_with_flags(
 
     // Follow the behavior of f*at syscalls: If AT_EMPTY_PATH is set and
     // pathname is empty, open the directory referred to by dirfd as the path.
-    if (flags & libc::AT_EMPTY_PATH != 0) && path_buf.is_empty() {
+    if contains_all_bits(flags, libc::AT_EMPTY_PATH) && path_buf.is_empty() {
         let dir_path = if open_flags.contains(FdBackedPathFlags::SYMLINKS_NO_FOLLOW) {
             // If AT_SYMLINK_NOFOLLOW is set, we *should* follow the /proc/<PID>/fd/<dirfd> symlink
             // to open the actual directory, instead of the magic symlink itself.
@@ -740,7 +740,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             let pathname = req.arg(1);
             let mode = req.arg(2) as c_int;
             let flags = req.arg(3);
-            if (flags & libc::AT_EACCESS as u64) != 0 {
+            if contains_all_bits(flags, libc::AT_EACCESS as u64) {
                 return Err(SyscallError::Errno(Errno::EOPNOTSUPP));
             }
             let path = resolve_path_at_with_flags(req.pid(), dirfd, pathname, flags)?;
@@ -887,6 +887,22 @@ fn syscall_wrap(ret: c_long) -> SysResult<()> {
     } else {
         Err(SyscallError::Errno(Errno::last()))
     }
+}
+
+/// Test if the given `falg` contains all bits of `bits`
+fn contains_all_bits<I>(flag: I, bits: I) -> bool
+where
+    I: std::ops::BitAnd<Output = I> + Eq + Copy,
+{
+    (flag & bits) == bits
+}
+
+/// Test if the given `falg` contains all bits of `bits`
+fn contains_any_bits<I>(flag: I, bits: I) -> bool
+where
+    I: std::ops::BitAnd<Output = I> + std::ops::Not<Output = I> + Eq + Copy,
+{
+    (flag & bits) != (flag & !flag)
 }
 
 #[cfg(test)]
