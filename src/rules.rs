@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  **/
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use bitflags::bitflags;
 use log::debug;
 use nix::NixPath;
@@ -75,7 +75,7 @@ bitflags! {
 impl FdBackedPath {
     pub fn open<P>(path: &P, flags: FdBackedPathFlags) -> nix::Result<Self>
     where
-        P: NixPath,
+        P: NixPath + ?Sized,
     {
         let mut oflags = nix::fcntl::OFlag::O_PATH | nix::fcntl::OFlag::O_CLOEXEC;
         if flags.contains(FdBackedPathFlags::SYMLINKS_NO_FOLLOW) {
@@ -88,6 +88,36 @@ impl FdBackedPath {
             fd,
             cpath: OnceCell::new(),
         })
+    }
+
+    /// Returns a parent directory's path and the filename component.
+    pub fn parent(&self) -> Result<(Self, CString)> {
+        let actual_path = std::fs::read_link(&self.path()).with_context(|| {
+            format!(
+                "Failed to read_link a path of FdBackedPath: {:?}",
+                &self.path()
+            )
+        })?;
+        let parent = FdBackedPath::open(
+            actual_path.parent().unwrap_or(Path::new("/")),
+            FdBackedPathFlags::SYMLINKS_NO_FOLLOW,
+        )
+        .with_context(|| {
+            format!(
+                "Failed to open a parent ({:?}) as FdBackedPath",
+                actual_path.parent()
+            )
+        })?;
+        let filename = match actual_path.file_name() {
+            Some(os_str) => CString::new(os_str.as_bytes()).with_context(|| {
+                format!("actual_path {actual_path:?} results in a CString error")
+            })?,
+            None if actual_path == Path::new("/") => {
+                CString::new("/").expect("[BUG] '/' should be able to be a CString")
+            }
+            None => bail!("file_name of '{actual_path:?}' is None"),
+        };
+        Ok((parent, filename))
     }
 
     pub fn path(&self) -> &Path {
@@ -284,6 +314,7 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::symlink;
+    use std::path::Path;
     use tempfile::TempDir;
 
     struct MockResolver {
@@ -309,6 +340,50 @@ mod tests {
         assert_eq!(Permissions::from_str("r").unwrap(), Permissions::READ);
         assert_eq!(Permissions::from_str("w").unwrap(), Permissions::WRITE);
         assert_eq!(Permissions::from_str("x").unwrap(), Permissions::EXECUTE);
+    }
+
+    #[test]
+    fn test_fdbackedpath_parent_returns_parent_and_filename() {
+        let tmpdir = TempDir::new().unwrap();
+        let nested_dir = tmpdir.path().join("nested");
+        fs::create_dir_all(&nested_dir).unwrap();
+        let file = nested_dir.join("file.txt");
+        fs::write(&file, b"test").unwrap();
+
+        let path = FdBackedPath::open(&file, FdBackedPathFlags::NONE).unwrap();
+        let (parent, filename) = path.parent().unwrap();
+
+        let resolved_parent = std::fs::read_link(parent.path()).unwrap();
+        assert_eq!(resolved_parent, nested_dir);
+        assert_eq!(filename.to_bytes(), b"file.txt");
+    }
+
+    #[test]
+    fn test_fdbackedpath_parent_handles_root() {
+        let root = FdBackedPath::open(Path::new("/"), FdBackedPathFlags::NONE).unwrap();
+        let (parent, filename) = root.parent().unwrap();
+
+        let resolved_parent = std::fs::read_link(parent.path()).unwrap();
+        assert_eq!(resolved_parent, PathBuf::from("/"));
+        assert_eq!(filename.to_bytes(), b"/");
+    }
+
+    #[test]
+    fn test_fdbackedpath_parent_resolves_symlink_target() {
+        let tmpdir = TempDir::new().unwrap();
+        let real_dir = tmpdir.path().join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+        let target = real_dir.join("file.txt");
+        fs::write(&target, b"data").unwrap();
+        let link = tmpdir.path().join("link.txt");
+        symlink(&target, &link).unwrap();
+
+        let path = FdBackedPath::open(&link, FdBackedPathFlags::NONE).unwrap();
+        let (parent, filename) = path.parent().unwrap();
+
+        let resolved_parent = std::fs::read_link(parent.path()).unwrap();
+        assert_eq!(resolved_parent, real_dir);
+        assert_eq!(filename.to_bytes(), b"file.txt");
     }
 
     #[test]
