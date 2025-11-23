@@ -209,33 +209,47 @@ fn resolve_path_at_with_flags(
     pathname_ptr: u64,
     flags: u64,
 ) -> SysResult<FdBackedPath> {
-    let flags = flags as c_int;
     // To be precise, AT_NO_AUTOMOUNT should be supported only by stat family,
     // but for simplicity, we just allow it for all f*at syscalls.
     let allowed = libc::AT_SYMLINK_NOFOLLOW
         | libc::AT_EMPTY_PATH
         | libc::AT_NO_AUTOMOUNT
         | FORCE_AT_EMPTY_PATH;
-    if contains_any_bits(flags, !allowed) {
+    if contains_any_bits(flags, !allowed as u64) {
         return Err(SyscallError::Errno(Errno::EOPNOTSUPP));
     }
-    let open_flags = if contains_all_bits(flags, libc::AT_SYMLINK_NOFOLLOW) {
+
+    let (path, fd_backed_path_flag) = construct_pathbuf(pid, dirfd, pathname_ptr, flags)?;
+    Ok(FdBackedPath::open(&path, fd_backed_path_flag)?)
+}
+
+/// Helper to construct a path that the target process refers to. The result path
+/// is constructed using `/proc/<PID>/fd` as the base path.
+fn construct_pathbuf(
+    pid: u32,
+    dirfd: u64,
+    pathname_ptr: u64,
+    open_flags: u64,
+) -> SysResult<(PathBuf, FdBackedPathFlags)> {
+    let open_flags = open_flags as c_int;
+
+    let fd_backed_path_flags = if (open_flags & libc::AT_SYMLINK_NOFOLLOW) != 0 {
         FdBackedPathFlags::SYMLINKS_NO_FOLLOW
     } else {
         FdBackedPathFlags::NONE
     };
 
     let path_buf;
-    if contains_all_bits(flags, FORCE_AT_EMPTY_PATH) {
+    if contains_all_bits(open_flags, FORCE_AT_EMPTY_PATH) {
         path_buf = PathBuf::new();
     } else {
         path_buf = copy_process_path(pid, pathname_ptr)
             .with_context(|| "[monitor] Failed to read path string from the target")?;
-        if path_buf.is_empty() && !contains_all_bits(flags, libc::AT_EMPTY_PATH) {
+        if path_buf.is_empty() && !contains_all_bits(open_flags, libc::AT_EMPTY_PATH) {
             return Err(SyscallError::Errno(Errno::EINVAL));
         }
         if path_buf.is_absolute() {
-            return Ok(FdBackedPath::open(&path_buf, open_flags)?);
+            return Ok((path_buf, fd_backed_path_flags));
         }
     }
 
@@ -247,15 +261,15 @@ fn resolve_path_at_with_flags(
 
     // Follow the behavior of f*at syscalls: If AT_EMPTY_PATH is set and
     // pathname is empty, open the directory referred to by dirfd as the path.
-    if contains_all_bits(flags, libc::AT_EMPTY_PATH) && path_buf.is_empty() {
-        // We always open the destination of the /proc/.../fd/X path
-        return Ok(FdBackedPath::open(&dir_path, FdBackedPathFlags::NONE)?);
+    if contains_all_bits(open_flags, libc::AT_EMPTY_PATH) && path_buf.is_empty() {
+        // None since we should always follow /proc/fd/X to open the target.
+        return Ok((dir_path, FdBackedPathFlags::NONE));
     }
 
     if !dir_path.is_dir() {
         return Err(SyscallError::Errno(Errno::ENOTDIR));
     }
-    Ok(FdBackedPath::open(&dir_path.join(path_buf), open_flags)?)
+    Ok((dir_path.join(path_buf), fd_backed_path_flags))
 }
 
 fn parse_ugid(raw: u64) -> SysResult<Option<u32>> {
