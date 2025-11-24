@@ -120,6 +120,17 @@ impl FdBackedPath {
         Ok((parent, filename))
     }
 
+    /// Returns a `PathBuf` to the path of the opened file descriptor of this
+    /// `FdBackedPath` points to.  Be careful about the TOCTOU problem; the
+    /// actual destination the FD points to can change at anytime after
+    /// `destination` is called, so there is no guarantee that the result
+    /// `PathBuf` is valid.
+    pub fn destination(&self) -> Result<PathBuf> {
+        // The kernel makes fd/X point to the actual file unless we used
+        // O_NOFOLLOW when opening the fd. So we can just read the link once.
+        Ok(std::fs::read_link(self.path())?)
+    }
+
     pub fn path(&self) -> &Path {
         let cpath = self.cpath();
         let os_str = OsStr::from_bytes(cpath.to_bytes());
@@ -167,6 +178,29 @@ impl RuleSet {
             std::fs::read_link(path.path()).ok()
         );
         false
+    }
+
+    /// Returns if `path_base` has all permissions `path_comparer` has.
+    pub fn allows_broader_permission(
+        &self,
+        path_base: &FdBackedPath,
+        path_comparer: &FdBackedPath,
+    ) -> bool {
+        let perm_base = self.get_allowed_perms(path_base);
+        let perm_comparer = self.get_allowed_perms(path_comparer);
+        perm_base.contains(perm_comparer)
+    }
+
+    fn get_allowed_perms(&self, path: &FdBackedPath) -> Permissions {
+        let mut result = Permissions::empty();
+        let destination = match path.destination() {
+            Ok(dest) => dest,
+            Err(_) => return Permissions::empty(),
+        };
+        for rule in &self.rules {
+            result.set(rule.get_allowed_perms(&destination), true);
+        }
+        result
     }
 }
 
@@ -298,14 +332,23 @@ impl Rule {
                 if !rule_perms.contains(perms) {
                     return false;
                 }
-                // The kernel make fd/X point to the actual file unless we used O_NOFOLLOW
-                // when opening the fd. So we can just read the link once.
-                match std::fs::read_link(path.path()) {
+                match path.destination() {
                     Ok(real) => real.starts_with(rule_path),
                     Err(_) => false,
                 }
             }
         }
+    }
+
+    fn get_allowed_perms(&self, path: &Path) -> Permissions {
+        match self {
+            Rule::Allow(rule_perms, rule_path) => {
+                if path.starts_with(rule_path) {
+                    return *rule_perms;
+                }
+            }
+        }
+        Permissions::empty()
     }
 }
 
@@ -651,5 +694,91 @@ mod tests {
         fs::write(&other, b"no").unwrap();
         let path = FdBackedPath::open(&other, FdBackedPathFlags::NONE).unwrap();
         assert!(!rule.allows_path(&path, Permissions::READ));
+    }
+
+    #[test]
+    fn test_allows_broader_permission_superset_perms() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let base_dir = root.join("base");
+        let compare_dir = root.join("compare");
+        fs::create_dir_all(&base_dir).unwrap();
+        fs::create_dir_all(&compare_dir).unwrap();
+
+        let base_file = base_dir.join("base.txt");
+        let compare_file = compare_dir.join("compare.txt");
+        fs::write(&base_file, b"base").unwrap();
+        fs::write(&compare_file, b"compare").unwrap();
+
+        let ruleset = RuleSet {
+            rules: vec![
+                Rule::Allow(
+                    Permissions::READ | Permissions::WRITE,
+                    fs::canonicalize(&base_dir).unwrap(),
+                ),
+                Rule::Allow(Permissions::READ, fs::canonicalize(&compare_dir).unwrap()),
+            ],
+        };
+
+        let base_fd = FdBackedPath::open(&base_file, FdBackedPathFlags::NONE).unwrap();
+        let compare_fd = FdBackedPath::open(&compare_file, FdBackedPathFlags::NONE).unwrap();
+
+        assert!(ruleset.allows_broader_permission(&base_fd, &compare_fd));
+    }
+
+    #[test]
+    fn test_allows_broader_permission_missing_permission() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let base_dir = root.join("base");
+        let compare_dir = root.join("compare");
+        fs::create_dir_all(&base_dir).unwrap();
+        fs::create_dir_all(&compare_dir).unwrap();
+
+        let base_file = base_dir.join("base.txt");
+        let compare_file = compare_dir.join("compare.txt");
+        fs::write(&base_file, b"base").unwrap();
+        fs::write(&compare_file, b"compare").unwrap();
+
+        let ruleset = RuleSet {
+            rules: vec![
+                Rule::Allow(Permissions::READ, fs::canonicalize(&base_dir).unwrap()),
+                Rule::Allow(
+                    Permissions::READ | Permissions::WRITE,
+                    fs::canonicalize(&compare_dir).unwrap(),
+                ),
+            ],
+        };
+
+        let base_fd = FdBackedPath::open(&base_file, FdBackedPathFlags::NONE).unwrap();
+        let compare_fd = FdBackedPath::open(&compare_file, FdBackedPathFlags::NONE).unwrap();
+
+        assert!(!ruleset.allows_broader_permission(&base_fd, &compare_fd));
+    }
+
+    #[test]
+    fn test_allows_broader_permission_combines_multiple_rules() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let parent_dir = root.join("parent");
+        let nested_dir = parent_dir.join("nested");
+        fs::create_dir_all(&nested_dir).unwrap();
+
+        let parent_file = parent_dir.join("parent.txt");
+        let nested_file = nested_dir.join("nested.txt");
+        fs::write(&parent_file, b"parent").unwrap();
+        fs::write(&nested_file, b"nested").unwrap();
+
+        let ruleset = RuleSet {
+            rules: vec![
+                Rule::Allow(Permissions::READ, fs::canonicalize(&parent_dir).unwrap()),
+                Rule::Allow(Permissions::WRITE, fs::canonicalize(&nested_dir).unwrap()),
+            ],
+        };
+
+        let parent_fd = FdBackedPath::open(&parent_file, FdBackedPathFlags::NONE).unwrap();
+        let nested_fd = FdBackedPath::open(&nested_file, FdBackedPathFlags::NONE).unwrap();
+
+        assert!(ruleset.allows_broader_permission(&nested_fd, &parent_fd));
     }
 }
