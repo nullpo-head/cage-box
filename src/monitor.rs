@@ -25,7 +25,7 @@ use nix::sys::stat::{FchmodatFlags, Mode, fstat};
 use nix::unistd::{AccessFlags, Gid, Uid, faccessat, fchownat, truncate};
 use nix::{NixPath, unistd};
 use std::collections::HashSet;
-use std::ffi::{CString, OsString};
+use std::ffi::CString;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -1001,7 +1001,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
                 libc::syscall(
                     libc::SYS_linkat,
                     libc::AT_FDCWD,
-                    old_path.cpath(),
+                    old_path.cpath().as_ptr(),
                     new_parent.fd(),
                     name.as_ptr(),
                     libc::AT_SYMLINK_FOLLOW,
@@ -3428,8 +3428,7 @@ mod tests {
                 Rule::Allow(Permissions::READ | Permissions::WRITE, broader_canon),
             ],
         };
-        let dest_broader_cstr =
-            CString::new(dest_broader_path.as_os_str().as_bytes()).unwrap();
+        let dest_broader_cstr = CString::new(dest_broader_path.as_os_str().as_bytes()).unwrap();
         let mut deny_req = FakeSeccompReq::new(libc::SYS_link as i32);
         deny_req
             .push_arg(src_cstr.as_ptr())
@@ -3443,7 +3442,7 @@ mod tests {
     }
 
     #[test]
-    fn link_source_symlink_returns_eloop() {
+    fn link_source_symlink_creates_symlink_hardlink() {
         let dir = tempdir().unwrap();
         let target_path = dir.path().join("target");
         fs::write(&target_path, b"target").unwrap();
@@ -3459,12 +3458,12 @@ mod tests {
         req.push_arg(link_cstr.as_ptr())
             .push_arg(new_link_cstr.as_ptr());
 
-        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
-            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::ELOOP),
-            other => panic!("expected ELOOP, got {:?}", other),
-        }
-        assert!(!new_link_path.exists());
-        assert!(target_path.exists());
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+        let src_meta = fs::symlink_metadata(&link_path).unwrap();
+        let new_meta = fs::symlink_metadata(&new_link_path).unwrap();
+        assert!(new_meta.file_type().is_symlink());
+        assert_eq!(src_meta.ino(), new_meta.ino());
+        assert_eq!(fs::read_link(&new_link_path).unwrap(), target_path);
     }
 
     #[test]
