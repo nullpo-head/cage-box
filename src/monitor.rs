@@ -96,7 +96,7 @@ fn start_monitoring_inner<U: UidGidRAII>(notif_fd: OwnedFd, ruleset: RuleSet) {
         };
         debug!("Received seccomp notification: {:?}", req);
         let result = match handle_path_syscall::<_, U>(&req, &ruleset) {
-            Ok(()) => 0,
+            Ok(NotifiedSyscallResult::Int(ret)) => ret as i32,
             Err(SyscallError::Errno(errno)) => errno as i32,
             Err(SyscallError::ProcessMemoryDenied(pid)) => {
                 let mut memory_warning_shown = memory_warning_shown.lock().expect("Failed to acquire a mutex for memory_warning_shown");
@@ -427,10 +427,18 @@ impl UidGidRAII for UgidNoOp {
     }
 }
 
+/// Represents a result of a syscall emulation by a seccomp notify
+#[derive(Debug, PartialEq, Eq)]
+enum NotifiedSyscallResult {
+    /// Regular int result which should be returned to the target process as the
+    /// result of the syscall
+    Int(i64),
+}
+
 fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
     req: C,
     ruleset: &RuleSet,
-) -> SysResult<()> {
+) -> SysResult<NotifiedSyscallResult> {
     debug!(
         "handling syscall {:?}",
         libseccomp::ScmpSyscall::from_raw_syscall(req.nr() as i32).get_name()
@@ -612,12 +620,13 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             req.validate()?;
 
             let mode = req.arg(1) as libc::mode_t;
-            return Ok(nix::sys::stat::fchmodat(
+            nix::sys::stat::fchmodat(
                 None,
                 path.cpath(),
                 Mode::from_bits(mode).ok_or(SyscallError::Errno(Errno::EINVAL))?,
                 FchmodatFlags::FollowSymlink,
-            )?);
+            )?;
+            Ok(NotifiedSyscallResult::Int(0))
         }
         libc::SYS_fchmodat => {
             let dirfd = req.arg(0);
@@ -632,12 +641,13 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             let mode = req.arg(2) as libc::mode_t;
             // Note: the kernel fchmodat does not recognize any flags, which are
             // emulated by glibc
-            return Ok(nix::sys::stat::fchmodat(
+            nix::sys::stat::fchmodat(
                 Some(dirfd as RawFd),
                 path.cpath(),
                 Mode::from_bits(mode).ok_or(SyscallError::Errno(Errno::EINVAL))?,
                 FchmodatFlags::FollowSymlink,
-            )?);
+            )?;
+            Ok(NotifiedSyscallResult::Int(0))
         }
         libc::SYS_fchmodat2 => {
             let dirfd = req.arg(0);
@@ -679,7 +689,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
                 group,
                 AtFlags::AT_EMPTY_PATH,
             )?;
-            Ok(())
+            Ok(NotifiedSyscallResult::Int(0))
         }
         libc::SYS_lchown => {
             let path = resolve_path_at_with_flags(
@@ -704,7 +714,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
                 group,
                 AtFlags::AT_EMPTY_PATH,
             )?;
-            Ok(())
+            Ok(NotifiedSyscallResult::Int(0))
         }
         libc::SYS_fchownat => {
             let path = resolve_path_at_with_flags(req.pid(), req.arg(0), req.arg(1), req.arg(4))?;
@@ -723,7 +733,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
                 group,
                 AtFlags::AT_EMPTY_PATH,
             )?;
-            Ok(())
+            Ok(NotifiedSyscallResult::Int(0))
         }
         libc::SYS_access => {
             let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
@@ -745,7 +755,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
                 access_mode,
                 AtFlags::AT_EMPTY_PATH | AtFlags::AT_EACCESS,
             )?;
-            Ok(())
+            Ok(NotifiedSyscallResult::Int(0))
         }
         libc::SYS_faccessat => {
             let dirfd = req.arg(0);
@@ -773,7 +783,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
                 access_mode,
                 AtFlags::AT_EMPTY_PATH | AtFlags::AT_EACCESS,
             )?;
-            Ok(())
+            Ok(NotifiedSyscallResult::Int(0))
         }
         libc::SYS_faccessat2 => {
             let dirfd = req.arg(0);
@@ -800,7 +810,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
                 access_mode,
                 AtFlags::AT_EMPTY_PATH | AtFlags::AT_EACCESS,
             )?;
-            Ok(())
+            Ok(NotifiedSyscallResult::Int(0))
         }
         libc::SYS_truncate => {
             let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
@@ -818,7 +828,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             let length = length as libc::off_t;
 
             truncate(path.cpath(), length)?;
-            Ok(())
+            Ok(NotifiedSyscallResult::Int(0))
         }
         libc::SYS_setxattr => {
             let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
@@ -884,7 +894,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
 
             let stat_bytes = StatBytes(stat_result);
             mem.write(statbuf_addr, &stat_bytes)?;
-            Ok(())
+            Ok(NotifiedSyscallResult::Int(0))
         }
         libc::SYS_newfstatat => {
             let dirfd = req.arg(0);
@@ -912,7 +922,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
 
             let stat_bytes = StatBytes(stat_result);
             mem.write(statbuf_addr, &stat_bytes)?;
-            Ok(())
+            Ok(NotifiedSyscallResult::Int(0))
         }
         // This syscall is implemented but not monitored yet, since we monitor
         // this only in the interactive mode
@@ -1018,9 +1028,9 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
 }
 
 /// Helper to convert a syscall return value to Result
-fn syscall_wrap(ret: c_long) -> SysResult<()> {
+fn syscall_wrap(ret: c_long) -> SysResult<NotifiedSyscallResult> {
     if ret == 0 {
-        Ok(())
+        Ok(NotifiedSyscallResult::Int(0))
     } else {
         Err(SyscallError::Errno(Errno::last()))
     }
@@ -1795,7 +1805,7 @@ mod tests {
         let mut req = FakeSeccompReq::new(libc::SYS_chmod as i32);
         req.push_arg(path_cstr.as_ptr()).push_arg(new_mode);
         match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
-            Ok(()) => {
+            Ok(NotifiedSyscallResult::Int(0)) => {
                 let metadata = fs::metadata(&path).unwrap();
                 assert_eq!(metadata.permissions().mode() & 0o777, new_mode);
             }
@@ -1874,7 +1884,7 @@ mod tests {
             .push_arg(new_gid.as_raw());
 
         match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
-            Ok(()) => {
+            Ok(NotifiedSyscallResult::Int(0)) => {
                 let metadata = fs::metadata(&path).unwrap();
                 assert_eq!(metadata.gid(), new_gid.as_raw());
             }
@@ -1952,7 +1962,7 @@ mod tests {
             .push_arg(gid.as_raw());
 
         match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
-            Ok(()) => {
+            Ok(NotifiedSyscallResult::Int(0)) => {
                 let symlink_gid_after = fs::symlink_metadata(&link_path).unwrap().gid();
                 assert_eq!(symlink_gid_after, gid.as_raw());
                 let target_gid_after = fs::metadata(&target_path).unwrap().gid();
@@ -2021,7 +2031,7 @@ mod tests {
             .push_arg(0u64);
 
         match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
-            Ok(()) => {
+            Ok(NotifiedSyscallResult::Int(0)) => {
                 let metadata = fs::metadata(&file_path).unwrap();
                 assert_eq!(metadata.gid(), gid.as_raw());
             }
@@ -2067,7 +2077,7 @@ mod tests {
             .push_arg(libc::AT_EMPTY_PATH);
 
         match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
-            Ok(()) => {}
+            Ok(NotifiedSyscallResult::Int(0)) => {}
             other => panic!("unexpected result: {:?}", other),
         }
     }
@@ -2465,7 +2475,7 @@ mod tests {
         req.push_arg(path_cstr.as_ptr()).push_arg(libc::F_OK as u64);
 
         match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
-            Ok(()) => {}
+            Ok(NotifiedSyscallResult::Int(0)) => {}
             other => panic!("unexpected result: {:?}", other),
         }
     }
@@ -2516,7 +2526,7 @@ mod tests {
             .push_arg(0u64);
 
         match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
-            Ok(()) => {}
+            Ok(NotifiedSyscallResult::Int(0)) => {}
             other => panic!("unexpected result: {:?}", other),
         }
     }
@@ -2576,7 +2586,7 @@ mod tests {
             .push_arg(0u64);
 
         match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
-            Ok(()) => {}
+            Ok(NotifiedSyscallResult::Int(0)) => {}
             other => panic!("unexpected result: {:?}", other),
         }
     }
@@ -2599,7 +2609,7 @@ mod tests {
             .push_arg(0u64);
 
         match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
-            Ok(()) => {}
+            Ok(NotifiedSyscallResult::Int(0)) => {}
             other => panic!("unexpected result: {:?}", other),
         }
     }
@@ -2659,7 +2669,7 @@ mod tests {
             .push_arg(0u64);
 
         match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
-            Ok(()) => {}
+            Ok(NotifiedSyscallResult::Int(0)) => {}
             other => panic!("unexpected result: {:?}", other),
         }
     }
@@ -2780,7 +2790,7 @@ mod tests {
             .push_arg(0);
 
         match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
-            Ok(()) => {
+            Ok(NotifiedSyscallResult::Int(0)) => {
                 let mut buf = vec![0u8; value.len()];
                 let ret = unsafe {
                     libc::getxattr(
@@ -2918,7 +2928,7 @@ mod tests {
             .push_arg(0);
 
         match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
-            Ok(()) => {
+            Ok(NotifiedSyscallResult::Int(0)) => {
                 panic!("lsetxattr should not be implemented");
             }
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EOPNOTSUPP),
