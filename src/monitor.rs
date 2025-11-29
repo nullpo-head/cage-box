@@ -977,6 +977,8 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
                 )
             })
         }
+        // This syscall is implemented but not monitored yet, since we monitor
+        // this only in the interactive mode
         libc::SYS_link => {
             let old_path = resolve_path_at_with_flags(
                 req.pid(),
