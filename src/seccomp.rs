@@ -424,11 +424,13 @@ mod tests {
     use libseccomp::ScmpNotifResp;
     use log::{debug, error};
     use nix::sys::signal;
+    use nix::sys::wait::{waitpid, WaitStatus};
     use nix::unistd::{ForkResult, fork, getpid};
     use nix::{libc, unistd};
+    use std::io::Write;
     use std::ffi::CString;
     use std::fs::File;
-    use std::os::fd::AsFd;
+    use std::os::fd::{AsFd, AsRawFd};
     use std::os::unix::ffi::OsStrExt;
     use std::process::exit;
     use std::sync::mpsc;
@@ -789,6 +791,138 @@ mod tests {
         match res {
             Err(PeekError::SyscallError(Errno::EINVAL)) => {}
             other => panic!("expected EINVAL for nonexistent pid, got: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn addfd_and_respond_injects_fd_and_sets_flags() {
+        let _ = env_logger::builder().is_test(true).try_init();
+
+        const CONTENTS: &[u8] = b"hello-from-addfd";
+        let mut temp = NamedTempFile::new().unwrap();
+        temp.write_all(CONTENTS).unwrap();
+
+        let (sender, receiver) = create_unix_socketpair().unwrap();
+        let (msg_r, msg_w) = unistd::pipe().unwrap();
+
+        match unsafe { fork() } {
+            Ok(ForkResult::Parent { child, .. }) => {
+                drop(sender);
+                drop(msg_w);
+                let notif_fd = receiver.recv_fd().unwrap().pop().unwrap();
+                receiver.ping().unwrap();
+
+                let req =
+                    ScmpNotifReq::receive(notif_fd.as_raw_fd()).expect("parent receive seccomp notif");
+                assert_eq!(req.data.syscall.get_name().unwrap().as_str(), "openat");
+                let file_to_inject = File::open(temp.path()).expect("open temp file for injection");
+
+                let injected_fd = addfd_and_respond(
+                    notif_fd.as_fd(),
+                    req.id,
+                    file_to_inject.as_fd(),
+                    libc::O_CLOEXEC as u32,
+                )
+                .expect("addfd ioctl");
+                assert!(injected_fd >= 0);
+
+                // Read child's report from the message pipe.
+                let mut msg = [0u8; 64];
+                let n = unistd::read(msg_r.as_raw_fd(), &mut msg).unwrap();
+                let trimmed = std::str::from_utf8(&msg[..n]).unwrap().trim();
+                drop(msg_r);
+
+                let status = waitpid(child, None).expect("waitpid child");
+                assert!(
+                    matches!(status, WaitStatus::Exited(_, 0)),
+                    "child exit status {status:?}"
+                );
+
+                if let Some(rest) = trimmed.strip_prefix("ok ") {
+                    let child_fd: i32 = rest.parse().expect("parse child fd");
+                    assert_eq!(
+                        child_fd,
+                        injected_fd,
+                        "returned fd from addfd should match child's fd"
+                    );
+                } else {
+                    panic!("child reported failure: {trimmed}");
+                }
+            }
+            Ok(ForkResult::Child) => {
+                drop(receiver);
+                drop(msg_r);
+
+                let openat_nr = ScmpSyscall::from_name("openat")
+                    .expect("get openat number")
+                    .as_raw_syscall();
+                let notif_fd = setup_seccomp_filter([openat_nr].iter().copied()).unwrap();
+                if let Err(e) = sender.send_fd(notif_fd) {
+                    let msg = format!("err sendfd {e}");
+                    let _ = unistd::write(&msg_w, msg.as_bytes());
+                    exit(1);
+                }
+                sender.pong().unwrap();
+
+                let path = CString::new(temp.path().as_os_str().as_bytes()).unwrap();
+                let fd = unsafe {
+                    libc::syscall(
+                        libc::SYS_openat,
+                        libc::AT_FDCWD,
+                        path.as_ptr(),
+                        libc::O_RDONLY,
+                    ) as libc::c_int
+                };
+                if fd < 0 {
+                    let msg = format!("err openat {}", Errno::last_raw());
+                    let _ = unistd::write(&msg_w, msg.as_bytes());
+                    exit(1);
+                }
+
+                let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+                if fd_flags & libc::FD_CLOEXEC == 0 {
+                    let _ = unistd::write(&msg_w, b"err nocloexec");
+                    unsafe {
+                        libc::close(fd);
+                    }
+                    exit(2);
+                }
+
+                let mut buf = [0u8; 64];
+                let n = unsafe {
+                    libc::read(
+                        fd,
+                        buf.as_mut_ptr() as *mut libc::c_void,
+                        buf.len(),
+                    )
+                };
+                if n < 0 {
+                    let msg = format!("err read {}", Errno::last_raw());
+                    let _ = unistd::write(&msg_w, msg.as_bytes());
+                    unsafe {
+                        libc::close(fd);
+                    }
+                    exit(3);
+                }
+                let read_back = &buf[..n as usize];
+                if read_back != CONTENTS {
+                    let msg = format!("err content {:?}", read_back);
+                    let _ = unistd::write(&msg_w, msg.as_bytes());
+                    unsafe {
+                        libc::close(fd);
+                    }
+                    exit(4);
+                }
+
+                let msg = format!("ok {}", fd);
+                let _ = unistd::write(&msg_w, msg.as_bytes());
+                unsafe {
+                    libc::close(fd);
+                }
+                drop(msg_w);
+                exit(0);
+            }
+            Err(_) => panic!("fork failed"),
         }
     }
 }
