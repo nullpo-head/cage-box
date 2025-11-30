@@ -17,6 +17,7 @@ use anyhow::{Context, Result, anyhow};
 use libseccomp::{ScmpAction, ScmpFilterContext, ScmpNotifReq, ScmpSyscall};
 use log::{debug, warn};
 use nix::errno::Errno;
+use nix::ioctl_write_ptr;
 use nix::sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags};
 use std::fs::{File, OpenOptions};
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
@@ -385,6 +386,26 @@ where
                 return Ok(());
             }
         }
+    }
+}
+
+// Defined in linux/seccomp.h
+const SECCOMP_IOC_MAGIC: u8 = b'!';
+const SECCOMP_IOCTL_NOTIF_ADDFD_MODE: u8 = 3;
+ioctl_write_ptr!(seccomp_notif_addfd, SECCOMP_IOC_MAGIC, SECCOMP_IOCTL_NOTIF_ADDFD_MODE, libseccomp_sys::seccomp_notif_addfd);
+
+pub fn addfd_and_respond(notif_fd: BorrowedFd, request_id: u64, fd: BorrowedFd, open_flags: u32) -> nix::Result<libc::c_int> {
+    let addfd = libseccomp_sys::seccomp_notif_addfd {
+        id: request_id,
+        flags: libseccomp_sys::SECCOMP_ADDFD_FLAG_SEND,
+        srcfd: fd.as_raw_fd() as u32,
+        newfd: 0,
+        newfd_flags: open_flags,
+    };
+    // SAFETY: notif_fd is valid during this call since it's a borrowed FD, and
+    // addfd is valid since we have just alloacted it.
+    unsafe {
+        seccomp_notif_addfd(notif_fd.as_raw_fd(), &addfd)
     }
 }
 
