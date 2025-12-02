@@ -84,6 +84,12 @@ pub struct Cli {
 
     #[command(flatten)]
     pub verbosity: Verbosity<InfoLevel>,
+
+    #[arg(
+        long = "seccomp-all-syscalls",
+        help = "Monitor all implemented syscalls with seccomp, including ones that Landlock can cover"
+    )]
+    pub seccomp_all_syscalls: bool,
 }
 
 #[cfg(test)]

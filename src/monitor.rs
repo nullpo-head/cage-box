@@ -41,7 +41,7 @@ use crate::sys_util::EffectiveUidGid;
 
 /// Enumeration of syscalls we should monitor, which are not covered by
 /// Landlock. This list is not exhaustive yet.
-static SYSCALL_TO_MONITOR: &[i32] = &[
+static DEFAULT_SYSCALLS_TO_MONITOR: &[i32] = &[
     libc::SYS_access as i32,
     libc::SYS_chmod as i32,
     libc::SYS_fchmodat as i32,
@@ -62,13 +62,27 @@ static SYSCALL_TO_MONITOR: &[i32] = &[
     libc::SYS_utimensat as i32,
 ];
 
+/// Syscalls that are implemented in the monitor but disabled by default,
+/// intended for debugging.
+static EXTRA_SYSCALLS_TO_MONITOR: &[i32] = &[
+    libc::SYS_unlink as i32,
+    libc::SYS_unlinkat as i32,
+    libc::SYS_link as i32,
+];
+
 /// Maximum extended attribute size from /usr/include/linux/limits.h
 const XATTR_SIZE_LIMIT: usize = 65536;
 
 /// Sets up the seccomp notification filter and returns the notification file
-/// descriptor of the installed filter.
-pub fn setup_seccomp_filter() -> Result<RawFd> {
-    let notif_fd = seccomp::setup_seccomp_filter(SYSCALL_TO_MONITOR.iter().copied())
+/// descriptor of the installed filter. When `monitor_all_syscalls` is true,
+/// opt-in syscalls handled in interactive mode are also monitored.
+pub fn setup_seccomp_filter(monitor_all_syscalls: bool) -> Result<RawFd> {
+    let mut syscalls: Vec<i32> = DEFAULT_SYSCALLS_TO_MONITOR.to_vec();
+    if monitor_all_syscalls {
+        syscalls.extend_from_slice(EXTRA_SYSCALLS_TO_MONITOR);
+    }
+
+    let notif_fd = seccomp::setup_seccomp_filter(syscalls.into_iter())
         .with_context(|| format!("Failed to setup seccomp filter"))?;
 
     Ok(notif_fd)
@@ -924,8 +938,6 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             mem.write(statbuf_addr, &stat_bytes)?;
             Ok(NotifiedSyscallResult::Int(0))
         }
-        // This syscall is implemented but not monitored yet, since we monitor
-        // this only in the interactive mode
         libc::SYS_unlink => {
             let target = resolve_path_at_with_flags(
                 req.pid(),
@@ -951,8 +963,6 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
                 )
             })
         }
-        // This syscall is implemented but not monitored yet, since we monitor
-        // this only in the interactive mode
         libc::SYS_unlinkat => {
             let dirfd = req.arg(0);
             let pathname_ptr = req.arg(1);
@@ -987,8 +997,6 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
                 )
             })
         }
-        // This syscall is implemented but not monitored yet, since we monitor
-        // this only in the interactive mode
         libc::SYS_link => {
             let old_path = resolve_path_at_with_flags(
                 req.pid(),

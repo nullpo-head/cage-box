@@ -85,8 +85,8 @@ fn main() -> Result<()> {
             drop(uxsock_parent);
             let sandbox_result: Result<_> = {
                 landlock::apply(&ruleset).with_context(|| "Failed to apply sandbox rules")?;
-                let notif_fd =
-                    setup_seccomp_filter().with_context(|| "Failed to set up seccomp filter")?;
+                let notif_fd = setup_seccomp_filter(args.seccomp_all_syscalls)
+                    .with_context(|| "Failed to set up seccomp filter")?;
                 uxsock_child
                     .send_fd(notif_fd)
                     .with_context(|| "Failed to send a notification fd")?;
