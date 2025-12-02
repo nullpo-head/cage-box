@@ -13,7 +13,6 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  **/
-
 use crate::rules::{PATH_CONSTANTS, PathResolver, Permissions, Rule, RuleSet};
 use anyhow::{Context, Result, anyhow};
 use std::fs;

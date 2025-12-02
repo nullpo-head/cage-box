@@ -392,9 +392,19 @@ where
 // Defined in linux/seccomp.h
 const SECCOMP_IOC_MAGIC: u8 = b'!';
 const SECCOMP_IOCTL_NOTIF_ADDFD_MODE: u8 = 3;
-ioctl_write_ptr!(seccomp_notif_addfd, SECCOMP_IOC_MAGIC, SECCOMP_IOCTL_NOTIF_ADDFD_MODE, libseccomp_sys::seccomp_notif_addfd);
+ioctl_write_ptr!(
+    seccomp_notif_addfd,
+    SECCOMP_IOC_MAGIC,
+    SECCOMP_IOCTL_NOTIF_ADDFD_MODE,
+    libseccomp_sys::seccomp_notif_addfd
+);
 
-pub fn addfd_and_respond(notif_fd: BorrowedFd, request_id: u64, fd: BorrowedFd, open_flags: u32) -> nix::Result<libc::c_int> {
+pub fn addfd_and_respond(
+    notif_fd: BorrowedFd,
+    request_id: u64,
+    fd: BorrowedFd,
+    open_flags: u32,
+) -> nix::Result<libc::c_int> {
     let addfd = libseccomp_sys::seccomp_notif_addfd {
         id: request_id,
         flags: libseccomp_sys::SECCOMP_ADDFD_FLAG_SEND,
@@ -404,9 +414,7 @@ pub fn addfd_and_respond(notif_fd: BorrowedFd, request_id: u64, fd: BorrowedFd, 
     };
     // SAFETY: notif_fd is valid during this call since it's a borrowed FD, and
     // addfd is valid since we have just alloacted it.
-    unsafe {
-        seccomp_notif_addfd(notif_fd.as_raw_fd(), &addfd)
-    }
+    unsafe { seccomp_notif_addfd(notif_fd.as_raw_fd(), &addfd) }
 }
 
 #[cfg(test)]
