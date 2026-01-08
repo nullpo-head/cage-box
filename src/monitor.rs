@@ -16,8 +16,8 @@
 use anyhow::{Context, Result};
 use bytemuck::NoUninit;
 use libc::{c_int, c_long};
-use libseccomp::notify_id_valid;
 use libseccomp::{ScmpNotifReq, ScmpNotifResp, error::SeccompErrno};
+use libseccomp::{ScmpNotifRespFlags, notify_id_valid};
 use log::{debug, error, warn};
 use nix::errno::Errno;
 use nix::fcntl::AtFlags;
@@ -26,7 +26,7 @@ use nix::unistd::{AccessFlags, Gid, Uid, faccessat, fchownat, truncate};
 use nix::{NixPath, unistd};
 use std::collections::HashSet;
 use std::ffi::CString;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -109,7 +109,24 @@ fn start_monitoring_inner<U: UidGidRAII>(notif_fd: OwnedFd, ruleset: RuleSet) {
             notif_fd: notif_fd.as_fd(),
         };
         debug!("Received seccomp notification: {:?}", req);
-        let result = match handle_path_syscall::<_, U>(&req, &ruleset) {
+
+        let syscall_result = handle_path_syscall::<_, U>(&req, &ruleset);
+
+        // If the emulated system call needs to return a FD, inject the result FD and send it to the target atomically.
+        if let Ok(NotifiedSyscallResult::Fd(fd)) = &syscall_result {
+            if let Err(e) = seccomp::addfd_and_respond(req.notif_fd, req.req.id, fd.as_fd(), 0) {
+                warn!("A file could not be sent to the target process. {e:#?}");
+                // Send EINVAL in case the target is blocked. This would result
+                // in EINPROGRESS if the target syscall is not blocked, which can be ignored.
+                let resp = ScmpNotifResp::new_error(req.req.id, libc::EINVAL, ScmpNotifRespFlags::empty());
+                let _ = resp.respond(notif_fd.as_raw_fd());
+            };
+            return;
+        }
+
+        // Return the result errno if the result action is not FD injection.
+        let result = match syscall_result {
+            Ok(NotifiedSyscallResult::Fd(_)) => unreachable!(),
             Ok(NotifiedSyscallResult::Int(ret)) => ret as i32,
             Err(SyscallError::Errno(errno)) => errno as i32,
             Err(SyscallError::ProcessMemoryDenied(pid)) => {
@@ -242,6 +259,9 @@ fn resolve_path_at_with_flags(
 /// Returns a pair of the FdBackedPath of the parent directory and CString of the basename.
 ///
 /// This functon returns EEXIST error if the path already exists.
+///
+/// FIXME: /proc/self is not handled correctly for now. It's solved for the
+/// monitor process instead of the targert process
 fn resolve_parent_at(
     pid: u32,
     dirfd: u64,
@@ -269,6 +289,8 @@ fn resolve_parent_at(
 
 /// Helper to construct a path that the target process refers to. The result path
 /// is constructed using `/proc/<PID>/fd` as the base path.
+/// FIXME: /proc/self is not handled correctly for now. It's solved for the
+/// monitor process instead of the targert process
 fn construct_pathbuf(
     pid: u32,
     dirfd: u64,
@@ -442,11 +464,15 @@ impl UidGidRAII for UgidNoOp {
 }
 
 /// Represents a result of a syscall emulation by a seccomp notify
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 enum NotifiedSyscallResult {
     /// Regular int result which should be returned to the target process as the
     /// result of the syscall
     Int(i64),
+    /// File descriptior that should be injected to the target process. The FD
+    /// number should be returned to the target process as the result of
+    /// the syscall.
+    Fd(OwnedFd),
 }
 
 fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
@@ -1027,6 +1053,89 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
                     libc::AT_SYMLINK_FOLLOW,
                 )
             })
+        }
+        // This syscall is implemented but not monitored yet, since we monitor
+        // this only in the interactive mode
+        libc::SYS_open => {
+            const ALLOWED_FLAGS: i32 = libc::O_APPEND
+                | libc::O_ASYNC
+                | libc::O_CLOEXEC
+                | libc::O_CREAT
+                | libc::O_DIRECT
+                | libc::O_DIRECTORY
+                | libc::O_DSYNC
+                | libc::O_EXCL
+                | libc::O_LARGEFILE
+                | libc::O_NDELAY
+                | libc::O_NOATIME
+                | libc::O_NOCTTY
+                | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK
+                | libc::O_PATH
+                | libc::O_RDONLY
+                | libc::O_RDWR
+                | libc::O_SYNC
+                | libc::O_TMPFILE
+                | libc::O_TRUNC
+                | libc::O_WRONLY;
+
+            let oflags = req.arg(1);
+            if contains_any_bits(oflags, !(ALLOWED_FLAGS as u64)) {
+                debug!("{oflags:x} contains unsupported bits. Allowed bits: {ALLOWED_FLAGS:x}");
+                return Err(SyscallError::Errno(Errno::EINVAL));
+            }
+
+            if contains_all_bits(oflags, libc::O_TMPFILE as u64) {
+                error!("O_TMPFILE is not implemented");
+                return Err(SyscallError::Errno(Errno::ENOSYS));
+            }
+
+            let resolution_flag = if contains_all_bits(req.arg(1), libc::O_NOFOLLOW as u64) {
+                libc::AT_SYMLINK_NOFOLLOW
+            } else {
+                0
+            };
+            let path = resolve_path_at_with_flags(
+                req.pid(),
+                libc::AT_FDCWD as u64,
+                req.arg(0),
+                resolution_flag as u64,
+            );
+
+            if matches!(path, Err(SyscallError::Errno(Errno::ENOENT)))
+                && contains_all_bits(oflags, libc::O_CREAT as u64)
+            {
+                error!("O_CREAT is not implemented");
+                return Err(SyscallError::Errno(Errno::ENOSYS));
+            }
+
+            let required_permission = if contains_any_bits(
+                oflags as i32,
+                libc::O_RDWR | libc::O_WRONLY | libc::O_TRUNC,
+            ) {
+                Permissions::WRITE
+            } else {
+                Permissions::READ
+            };
+
+            let path = path.with_context(|| "Failed to resolve path")?;
+            if !ruleset.allows_path(&path, required_permission) {
+                return Err(SyscallError::Errno(Errno::EPERM));
+            }
+
+            let _ugid_guard = Ugid::set_eid_of(req.pid())?;
+            req.validate()?;
+
+            let fd = nix::fcntl::openat(
+                None,
+                path.path(),
+                nix::fcntl::OFlag::from_bits_retain(oflags as i32),
+                nix::sys::stat::Mode::from_bits_retain(req.arg(2) as u32),
+            )?;
+            // SAFETY: we just successfully opened this fd.
+            let fd = unsafe {OwnedFd::from_raw_fd(fd)};
+
+            Ok(NotifiedSyscallResult::Fd(fd))
         }
 
         _ => {
@@ -3514,5 +3623,203 @@ mod tests {
         assert!(dest_path.exists());
         assert_eq!(fs::read(&dest_path).unwrap(), b"payload");
         assert!(dest_dir.join("linked").exists());
+    }
+
+    #[test]
+    fn open_allowed_absolute_path_opens_it() {
+        let mut tmp = NamedTempFile::new().unwrap();
+        tmp.write_all(b"open test").unwrap();
+        let path = tmp.path().to_path_buf();
+
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::READ);
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_open as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg(libc::O_RDONLY as u64)
+            .push_arg(0u64);
+
+        let result = handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+        if let NotifiedSyscallResult::Fd(fd) = result {
+            let mut file = File::from(fd);
+            let mut content = String::new();
+            use std::io::Read;
+            file.read_to_string(&mut content).unwrap();
+            assert_eq!(content, "open test");
+        } else {
+            panic!("Expected Fd result, got {:?}", result);
+        }
+    }
+
+    #[test]
+    fn open_allowed_path_ugid_set() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::READ);
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_open as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg(libc::O_RDONLY as u64)
+            .push_arg(0u64);
+
+        FakeUgidSetter::clear();
+        let res = handle_path_syscall::<_, FakeUgidSetter>(&req, &ruleset);
+        assert!(matches!(res, Ok(NotifiedSyscallResult::Fd(_))));
+        FakeUgidSetter::assert_eid_called();
+    }
+
+    #[test]
+    fn open_denied_path_returns_eperm() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_open as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg(libc::O_RDONLY as u64)
+            .push_arg(0u64);
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &RuleSet::default()) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn open_allowed_path_with_invalid_notification_returns_eperm() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::READ);
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_open as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg(libc::O_RDONLY as u64)
+            .push_arg(0u64)
+            .deny_validation();
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn open_relative_path_opens_it() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("file");
+        fs::write(&file_path, b"relative content").unwrap();
+
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::READ);
+
+        // Save original CWD
+        let original_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(dir.path()).unwrap();
+
+        // Ensure CWD is restored even if test panics
+        struct RestoreCwd(PathBuf);
+        impl Drop for RestoreCwd {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+        let _guard = RestoreCwd(original_cwd);
+
+        // 1. Open "file"
+        let rel_cstr = CString::new("file").unwrap();
+        let mut req = FakeSeccompReq::new(libc::SYS_open as i32);
+        req.push_arg(rel_cstr.as_ptr())
+            .push_arg(libc::O_RDONLY as u64)
+            .push_arg(0u64);
+
+        let result = handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+        if let NotifiedSyscallResult::Fd(fd) = result {
+            let mut file = File::from(fd);
+            let mut content = String::new();
+            use std::io::Read;
+            file.read_to_string(&mut content).unwrap();
+            assert_eq!(content, "relative content");
+        } else {
+            panic!("Expected Fd result for 'file', got {:?}", result);
+        }
+
+        // 2. Open "./file"
+        let dot_rel_cstr = CString::new("./file").unwrap();
+        let mut req = FakeSeccompReq::new(libc::SYS_open as i32);
+        req.push_arg(dot_rel_cstr.as_ptr())
+            .push_arg(libc::O_RDONLY as u64)
+            .push_arg(0u64);
+
+        let result = handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+        if let NotifiedSyscallResult::Fd(fd) = result {
+            let mut file = File::from(fd);
+            let mut content = String::new();
+            use std::io::Read;
+            file.read_to_string(&mut content).unwrap();
+            assert_eq!(content, "relative content");
+        } else {
+            panic!("Expected Fd result for './file', got {:?}", result);
+        }
+
+        // 3. Test ".." resolution
+        let subdir = dir.path().join("subdir");
+        fs::create_dir(&subdir).unwrap();
+        std::env::set_current_dir(&subdir).unwrap();
+
+        let dotdot_rel_cstr = CString::new("../file").unwrap();
+        let mut req = FakeSeccompReq::new(libc::SYS_open as i32);
+        req.push_arg(dotdot_rel_cstr.as_ptr())
+            .push_arg(libc::O_RDONLY as u64)
+            .push_arg(0u64);
+
+        let result = handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+        if let NotifiedSyscallResult::Fd(fd) = result {
+            let mut file = File::from(fd);
+            let mut content = String::new();
+            use std::io::Read;
+            file.read_to_string(&mut content).unwrap();
+            assert_eq!(content, "relative content");
+        } else {
+            panic!("Expected Fd result for '../file', got {:?}", result);
+        }
+    }
+
+    #[test]
+    fn open_symbolic_link_opens_it() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::write(&target, b"content").unwrap();
+        let link = dir.path().join("link");
+        symlink(&target, &link).unwrap();
+
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::READ);
+        let link_cstr = CString::new(link.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_open as i32);
+        req.push_arg(link_cstr.as_ptr())
+            .push_arg(libc::O_RDONLY as u64)
+            .push_arg(0u64);
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+            Ok(NotifiedSyscallResult::Fd(fd)) => {
+                let mut file = File::from(fd);
+                use std::io::Read;
+                let mut content = String::new();
+                file.read_to_string(&mut content).unwrap();
+                assert_eq!(content, "content");
+            }
+            other => panic!("unexpected result: {:?}", other),
+        }
+
+        let mut req = FakeSeccompReq::new(libc::SYS_open as i32);
+        req.push_arg(link_cstr.as_ptr())
+            .push_arg((libc::O_RDONLY | libc::O_NOFOLLOW) as u64)
+            .push_arg(0u64);
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::ELOOP),
+            other => panic!("expected ELOOP for O_NOFOLLOW on symlink, got {:?}", other),
+        }
     }
 }
