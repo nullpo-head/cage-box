@@ -68,6 +68,7 @@ static EXTRA_SYSCALLS_TO_MONITOR: &[i32] = &[
     libc::SYS_unlink as i32,
     libc::SYS_unlinkat as i32,
     libc::SYS_link as i32,
+    libc::SYS_open as i32,
 ];
 
 /// Maximum extended attribute size from /usr/include/linux/limits.h
@@ -211,6 +212,16 @@ impl From<anyhow::Error> for SyscallError {
         if let Some(errno) = e.downcast_ref::<nix::Error>() {
             debug!("err {} due to {:?}", errno.desc(), e);
             return SyscallError::Errno(errno.clone());
+        }
+        if let Some(err) = e.downcast_ref::<SyscallError>() {
+            debug!("Returning an error {err:?} due to {e:?}");
+            match err {
+                SyscallError::Errno(errno) => return SyscallError::Errno(errno.clone()),
+                SyscallError::ProcessMemoryDenied(pid) => {
+                    return SyscallError::ProcessMemoryDenied(*pid);
+                }
+                SyscallError::Unexpected(_) => return SyscallError::Unexpected(e),
+            }
         }
         match e.downcast_ref::<PeekError>() {
             Some(PeekError::SyscallError(errno)) => SyscallError::Errno(errno.clone()),
@@ -1057,91 +1068,147 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
         // This syscall is implemented but not monitored yet, since we monitor
         // this only in the interactive mode
         libc::SYS_open => {
-            const ALLOWED_FLAGS: i32 = libc::O_APPEND
-                | libc::O_ASYNC
-                | libc::O_CLOEXEC
-                | libc::O_CREAT
-                | libc::O_DIRECT
-                | libc::O_DIRECTORY
-                | libc::O_DSYNC
-                | libc::O_EXCL
-                | libc::O_LARGEFILE
-                | libc::O_NDELAY
-                | libc::O_NOATIME
-                | libc::O_NOCTTY
-                | libc::O_NOFOLLOW
-                | libc::O_NONBLOCK
-                | libc::O_PATH
-                | libc::O_RDONLY
-                | libc::O_RDWR
-                | libc::O_SYNC
-                | libc::O_TMPFILE
-                | libc::O_TRUNC
-                | libc::O_WRONLY;
-
-            let oflags = req.arg(1);
-            if contains_any_bits(oflags, !(ALLOWED_FLAGS as u64)) {
-                debug!("{oflags:x} contains unsupported bits. Allowed bits: {ALLOWED_FLAGS:x}");
-                return Err(SyscallError::Errno(Errno::EINVAL));
-            }
-
-            if contains_all_bits(oflags, libc::O_TMPFILE as u64) {
-                error!("O_TMPFILE is not implemented");
-                return Err(SyscallError::Errno(Errno::ENOSYS));
-            }
-
-            let resolution_flag = if contains_all_bits(req.arg(1), libc::O_NOFOLLOW as u64) {
-                libc::AT_SYMLINK_NOFOLLOW
-            } else {
-                0
-            };
-            let path = resolve_path_at_with_flags(
-                req.pid(),
-                libc::AT_FDCWD as u64,
-                req.arg(0),
-                resolution_flag as u64,
-            );
-
-            if matches!(path, Err(SyscallError::Errno(Errno::ENOENT)))
-                && contains_all_bits(oflags, libc::O_CREAT as u64)
-            {
-                error!("O_CREAT is not implemented");
-                return Err(SyscallError::Errno(Errno::ENOSYS));
-            }
-
-            let required_permission = if contains_any_bits(
-                oflags as i32,
-                libc::O_RDWR | libc::O_WRONLY | libc::O_TRUNC,
-            ) {
-                Permissions::WRITE
-            } else {
-                Permissions::READ
-            };
-
-            let path = path.with_context(|| "Failed to resolve path")?;
-            if !ruleset.allows_path(&path, required_permission) {
-                return Err(SyscallError::Errno(Errno::EPERM));
-            }
-
-            let _ugid_guard = Ugid::set_eid_of(req.pid())?;
-            req.validate()?;
-
-            let fd = nix::fcntl::openat(
-                None,
-                path.path(),
-                nix::fcntl::OFlag::from_bits_retain(oflags as i32),
-                nix::sys::stat::Mode::from_bits_retain(req.arg(2) as u32),
-            )?;
-            // SAFETY: we just successfully opened this fd.
-            let fd = unsafe {OwnedFd::from_raw_fd(fd)};
-
+            let fd = handle_open::<_, Ugid>(req, ruleset)?;
             Ok(NotifiedSyscallResult::Fd(fd))
         }
-
         _ => {
             return Err(SyscallError::Errno(Errno::EPERM));
         }
     }
+}
+
+fn handle_open<C: SeccompContext, Ugid: UidGidRAII>(
+    req: C,
+    ruleset: &RuleSet,
+) -> Result<OwnedFd, SyscallError> {
+    const ALLOWED_FLAGS: i32 = libc::O_APPEND
+        | libc::O_ASYNC
+        | libc::O_CLOEXEC
+        | libc::O_CREAT
+        | libc::O_DIRECT
+        | libc::O_DIRECTORY
+        | libc::O_DSYNC
+        | libc::O_EXCL
+        | libc::O_LARGEFILE
+        | libc::O_NDELAY
+        | libc::O_NOATIME
+        | libc::O_NOCTTY
+        | libc::O_NOFOLLOW
+        | libc::O_NONBLOCK
+        | libc::O_PATH
+        | libc::O_RDONLY
+        | libc::O_RDWR
+        | libc::O_SYNC
+        | libc::O_TMPFILE
+        | libc::O_TRUNC
+        | libc::O_WRONLY;
+
+    let oflags = req.arg(1);
+    if contains_any_bits(oflags, !(ALLOWED_FLAGS as u64)) {
+        debug!("{oflags:x} contains unsupported bits. Allowed bits: {ALLOWED_FLAGS:x}");
+        return Err(SyscallError::Errno(Errno::EINVAL));
+    }
+    if contains_all_bits(oflags, libc::O_TMPFILE as u64) {
+        error!("O_TMPFILE is not implemented");
+        return Err(SyscallError::Errno(Errno::ENOSYS));
+    }
+
+    let resolution_flag = if contains_all_bits(req.arg(1), libc::O_NOFOLLOW as u64) {
+        libc::AT_SYMLINK_NOFOLLOW
+    } else {
+        0
+    };
+
+    let fd = match open_existing_path::<_, Ugid>(&req, ruleset, oflags, resolution_flag) {
+        Err(SyscallError::Errno(Errno::ENOENT))
+            if contains_all_bits(oflags, libc::O_CREAT as u64) =>
+        {
+            match create_path::<_, Ugid>(&req, ruleset, oflags) {
+                // If the file is created by another process after open_existing_path_at
+                // returned ENOENT, we try opening it again.
+                Err(SyscallError::Errno(Errno::EEXIST)) => {
+                    open_existing_path::<_, Ugid>(&req, ruleset, oflags, resolution_flag)
+                }
+                other => other,
+            }
+        }
+        other => other,
+    }?;
+
+    Ok(fd)
+}
+
+fn open_existing_path<C: SeccompContext, Ugid: UidGidRAII>(
+    req: &C,
+    ruleset: &RuleSet,
+    oflags: u64,
+    resolution_flag: i32,
+) -> Result<OwnedFd, SyscallError> {
+    let path = resolve_path_at_with_flags(
+        req.pid(),
+        libc::AT_FDCWD as u64,
+        req.arg(0),
+        resolution_flag as u64,
+    );
+
+    let path = path.with_context(|| "Failed to resolve path")?;
+
+    let required_permission =
+        if contains_any_bits(oflags as i32, libc::O_RDWR | libc::O_WRONLY | libc::O_TRUNC) {
+            Permissions::WRITE
+        } else {
+            Permissions::READ
+        };
+
+    if !ruleset.allows_path(&path, required_permission) {
+        return Err(SyscallError::Errno(Errno::EPERM));
+    }
+
+    let _ugid_guard = Ugid::set_eid_of(req.pid())?;
+    req.validate()?;
+
+    let fd = nix::fcntl::openat(
+        None,
+        path.path(),
+        nix::fcntl::OFlag::from_bits_retain(oflags as i32),
+        nix::sys::stat::Mode::from_bits_retain(req.arg(2) as u32),
+    )?;
+
+    // SAFETY: fd is obtained from a successful nix::fcntl::openat call
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+
+    Ok(fd)
+}
+
+fn create_path<C: SeccompContext, Ugid: UidGidRAII>(
+    req: &C,
+    ruleset: &RuleSet,
+    oflags: u64,
+) -> Result<OwnedFd, SyscallError> {
+    let (new_parent, name) = resolve_parent_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))
+        .with_context(|| "Failed to resolve parent path for creating a file")?;
+
+    if !ruleset.allows_path(&new_parent, Permissions::WRITE) {
+        debug!("Creating a file for {name:?} for {new_parent:?} is not permitted by the ruleset");
+        return Err(SyscallError::Errno(Errno::EPERM));
+    }
+
+    let _ugid_guard = Ugid::set_eid_of(req.pid())?;
+    req.validate()?;
+
+    let fd = nix::fcntl::openat(
+        Some(new_parent.fd().as_raw_fd()),
+        name.as_c_str(),
+        nix::fcntl::OFlag::from_bits_retain(oflags as i32)
+            | nix::fcntl::OFlag::O_CREAT
+            | nix::fcntl::OFlag::O_EXCL,
+        nix::sys::stat::Mode::from_bits_retain(req.arg(2) as u32),
+    )?;
+
+    // SAFETY: fd is obtained from a successful nix::fcntl::openat call
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+
+    Ok(fd)
 }
 
 /// Helper to convert a syscall return value to Result
@@ -1339,6 +1406,14 @@ mod tests {
         FakeUgidSetter::clear();
         assert!(handle_path_syscall::<_, FakeUgidSetter>(req, ruleset).is_ok());
         FakeUgidSetter::assert_rid_called();
+    }
+
+    // Ensure CWD is restored even if test panics
+    struct RestoreCwd(PathBuf);
+    impl Drop for RestoreCwd {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
     }
 
     fn allow_ruleset(paths: Vec<&Path>, perms: Permissions) -> RuleSet {
@@ -3717,13 +3792,6 @@ mod tests {
         let original_cwd = std::env::current_dir().unwrap();
         std::env::set_current_dir(dir.path()).unwrap();
 
-        // Ensure CWD is restored even if test panics
-        struct RestoreCwd(PathBuf);
-        impl Drop for RestoreCwd {
-            fn drop(&mut self) {
-                let _ = std::env::set_current_dir(&self.0);
-            }
-        }
         let _guard = RestoreCwd(original_cwd);
 
         // 1. Open "file"
@@ -3821,5 +3889,207 @@ mod tests {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::ELOOP),
             other => panic!("expected ELOOP for O_NOFOLLOW on symlink, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn open_new_file_at_allowed_absolute_dir_creates_it() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("newfile");
+
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+
+        let file_cstr = CString::new(file_path.as_os_str().as_bytes()).unwrap();
+        let mut req = FakeSeccompReq::new(libc::SYS_open as i32);
+        req.push_arg(file_cstr.as_ptr())
+            .push_arg((libc::O_CREAT | libc::O_WRONLY) as u64)
+            .push_arg(0o644u64);
+
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+        assert!(file_path.exists());
+    }
+
+    #[test]
+    fn open_new_file_at_allowed_dir_ugid_set() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("newfile");
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let file_cstr = CString::new(file_path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_open as i32);
+        req.push_arg(file_cstr.as_ptr())
+            .push_arg((libc::O_CREAT | libc::O_WRONLY) as u64)
+            .push_arg(0o644u64);
+
+        expect_eid_guard(&req, &ruleset);
+    }
+
+    #[test]
+    fn open_new_file_at_invalid_notification_returns_eperm() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("newfile");
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let file_cstr = CString::new(file_path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_open as i32);
+        req.push_arg(file_cstr.as_ptr())
+            .push_arg((libc::O_CREAT | libc::O_WRONLY) as u64)
+            .push_arg(0o644u64)
+            .deny_validation();
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn open_new_file_at_denied_dir_returns_eperm() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("newfile");
+        // Only READ permission, but we try to create (WRITE implied/needed)
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::READ);
+        let file_cstr = CString::new(file_path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_open as i32);
+        req.push_arg(file_cstr.as_ptr())
+            .push_arg((libc::O_CREAT | libc::O_WRONLY) as u64)
+            .push_arg(0o644u64);
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn open_new_file_at_allowed_relative_dir_creates_it() {
+        let _ = env_logger::builder().is_test(true).try_init();
+
+        let dir = tempdir().unwrap();
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+
+        let original_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(dir.path()).unwrap();
+        let _guard = RestoreCwd(original_cwd);
+
+        // 1. "./newfile"
+        let file_path = dir.path().join("newfile");
+        let rel_cstr = CString::new("./newfile").unwrap();
+        let mut req = FakeSeccompReq::new(libc::SYS_open as i32);
+        req.push_arg(rel_cstr.as_ptr())
+            .push_arg((libc::O_CREAT | libc::O_WRONLY) as u64)
+            .push_arg(0o644u64);
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+        assert!(file_path.exists());
+
+        // 2. "subdir/newfile"
+        let subdir = dir.path().join("subdir");
+        fs::create_dir(&subdir).unwrap();
+        let file_path_subdir = subdir.join("newfile");
+        let rel_cstr_subdir = CString::new("subdir/newfile").unwrap();
+        let mut req = FakeSeccompReq::new(libc::SYS_open as i32);
+        req.push_arg(rel_cstr_subdir.as_ptr())
+            .push_arg((libc::O_CREAT | libc::O_WRONLY) as u64)
+            .push_arg(0o644u64);
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+        assert!(file_path_subdir.exists());
+
+        // 3. "../newfile_parent" (from subdir)
+        std::env::set_current_dir(&subdir).unwrap();
+        let file_path_parent = dir.path().join("newfile_parent");
+        let rel_cstr_parent = CString::new("../newfile_parent").unwrap();
+        let mut req = FakeSeccompReq::new(libc::SYS_open as i32);
+        req.push_arg(rel_cstr_parent.as_ptr())
+            .push_arg((libc::O_CREAT | libc::O_WRONLY) as u64)
+            .push_arg(0o644u64);
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+        assert!(file_path_parent.exists());
+    }
+
+    #[test]
+    fn open_new_file_at_allowed_symbolic_link_dir_creates_it() {
+        let dir = tempdir().unwrap();
+        let allowed_dir = dir.path().join("allowed_dir");
+        fs::create_dir(&allowed_dir).unwrap();
+        let ruleset = allow_ruleset(vec![allowed_dir.as_path()], Permissions::WRITE);
+
+        // Case 1: Symlink inside temp dir pointing to allowed dir (relative)
+        let link_to_allowed = dir.path().join("link_to_allowed");
+        symlink("allowed_dir", &link_to_allowed).unwrap();
+
+        let file1 = allowed_dir.join("file1");
+        let path_cstr = CString::new(link_to_allowed.join("file1").as_os_str().as_bytes()).unwrap();
+        let mut req = FakeSeccompReq::new(libc::SYS_open as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg((libc::O_CREAT | libc::O_WRONLY) as u64)
+            .push_arg(0o644u64);
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+        assert!(file1.exists());
+
+        // Case 2: Symlink pointing to absolute path of allowed dir
+        let link_abs = dir.path().join("link_abs");
+        symlink(&allowed_dir, &link_abs).unwrap();
+        let file2 = allowed_dir.join("file2");
+        let path_cstr = CString::new(link_abs.join("file2").as_os_str().as_bytes()).unwrap();
+        let mut req = FakeSeccompReq::new(libc::SYS_open as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg((libc::O_CREAT | libc::O_WRONLY) as u64)
+            .push_arg(0o644u64);
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+        assert!(file2.exists());
+    }
+
+    #[test]
+    fn open_new_file_at_denied_symoblic_link_dir_returns_eperm() {
+        let dir = tempdir().unwrap();
+        let allowed_dir = dir.path().join("allowed");
+        let denied_dir = dir.path().join("denied");
+        fs::create_dir(&allowed_dir).unwrap();
+        fs::create_dir(&denied_dir).unwrap();
+
+        let ruleset = allow_ruleset(vec![allowed_dir.as_path()], Permissions::WRITE);
+
+        // Case 1: Symlink points to relative denied dir "../denied"
+        let link_rel = allowed_dir.join("link_rel");
+        symlink("../denied", &link_rel).unwrap();
+
+        let target_rel = link_rel.join("newfile1");
+        let path_cstr = CString::new(target_rel.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_open as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg((libc::O_CREAT | libc::O_WRONLY) as u64)
+            .push_arg(0o644u64);
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!(
+                "expected EPERM for relative link to denied dir, got {:?}",
+                other
+            ),
+        }
+        assert!(!denied_dir.join("newfile1").exists());
+
+        // Case 2: Symlink points to absolute denied dir
+        let link_abs = allowed_dir.join("link_abs");
+        symlink(&denied_dir, &link_abs).unwrap();
+
+        let target_abs = link_abs.join("newfile2");
+        let path_cstr = CString::new(target_abs.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_open as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg((libc::O_CREAT | libc::O_WRONLY) as u64)
+            .push_arg(0o644u64);
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!(
+                "expected EPERM for absolute link to denied dir, got {:?}",
+                other
+            ),
+        }
+        assert!(!denied_dir.join("newfile2").exists());
     }
 }
