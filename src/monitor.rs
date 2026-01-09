@@ -1069,8 +1069,8 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
         // this only in the interactive mode
         libc::SYS_open => {
             let pathname_ptr = req.arg(0);
-            let oflags = req.arg(1) as i32;
-            let mode = req.arg(2) as u32;
+            let oflags = nix::fcntl::OFlag::from_bits_retain(req.arg(1) as i32);
+            let mode = nix::sys::stat::Mode::from_bits_retain(req.arg(2) as u32);
             let fd = handle_open::<_, Ugid>(req, ruleset, pathname_ptr, oflags, mode)?;
             Ok(NotifiedSyscallResult::Fd(fd))
         }
@@ -1084,8 +1084,8 @@ fn handle_open<C: SeccompContext, Ugid: UidGidRAII>(
     req: C,
     ruleset: &RuleSet,
     pathname_ptr: u64,
-    oflags: i32,
-    mode: u32,
+    oflags: nix::fcntl::OFlag,
+    mode: nix::sys::stat::Mode,
 ) -> Result<OwnedFd, SyscallError> {
     const ALLOWED_FLAGS: i32 = libc::O_APPEND
         | libc::O_ASYNC
@@ -1109,16 +1109,16 @@ fn handle_open<C: SeccompContext, Ugid: UidGidRAII>(
         | libc::O_TRUNC
         | libc::O_WRONLY;
 
-    if contains_any_bits(oflags, !(ALLOWED_FLAGS)) {
-        debug!("{oflags:x} contains unsupported bits. Allowed bits: {ALLOWED_FLAGS:x}");
+    if (oflags.bits() & !ALLOWED_FLAGS) != 0 {
+        debug!("{:x} contains unsupported bits. Allowed bits: {ALLOWED_FLAGS:x}", oflags.bits());
         return Err(SyscallError::Errno(Errno::EINVAL));
     }
-    if contains_all_bits(oflags, libc::O_TMPFILE) {
+    if oflags.contains(nix::fcntl::OFlag::O_TMPFILE) {
         error!("O_TMPFILE is not implemented");
         return Err(SyscallError::Errno(Errno::ENOSYS));
     }
 
-    let resolution_flag = if contains_all_bits(oflags, libc::O_NOFOLLOW) {
+    let resolution_flag = if oflags.contains(nix::fcntl::OFlag::O_NOFOLLOW) {
         libc::AT_SYMLINK_NOFOLLOW
     } else {
         0
@@ -1126,7 +1126,7 @@ fn handle_open<C: SeccompContext, Ugid: UidGidRAII>(
 
     let fd = match open_existing_path::<_, Ugid>(&req, ruleset, resolution_flag, pathname_ptr, oflags, mode) {
         Err(SyscallError::Errno(Errno::ENOENT))
-            if contains_all_bits(oflags, libc::O_CREAT) =>
+            if oflags.contains(nix::fcntl::OFlag::O_CREAT) =>
         {
             match create_path::<_, Ugid>(&req, ruleset, pathname_ptr, oflags, mode) {
                 // If the file is created by another process after open_existing_path_at
@@ -1148,8 +1148,8 @@ fn open_existing_path<C: SeccompContext, Ugid: UidGidRAII>(
     ruleset: &RuleSet,
     resolution_flag: i32,
     pathname_ptr: u64,
-    oflags: i32,
-    mode: u32,
+    oflags: nix::fcntl::OFlag,
+    mode: nix::sys::stat::Mode,
 ) -> Result<OwnedFd, SyscallError> {
     let path = resolve_path_at_with_flags(
         req.pid(),
@@ -1161,7 +1161,7 @@ fn open_existing_path<C: SeccompContext, Ugid: UidGidRAII>(
     let path = path.with_context(|| "Failed to resolve path")?;
 
     let required_permission =
-        if contains_any_bits(oflags, libc::O_RDWR | libc::O_WRONLY | libc::O_TRUNC) {
+        if oflags.intersects(nix::fcntl::OFlag::O_RDWR | nix::fcntl::OFlag::O_WRONLY | nix::fcntl::OFlag::O_TRUNC) {
             Permissions::WRITE
         } else {
             Permissions::READ
@@ -1177,8 +1177,8 @@ fn open_existing_path<C: SeccompContext, Ugid: UidGidRAII>(
     let fd = nix::fcntl::openat(
         None,
         path.path(),
-        nix::fcntl::OFlag::from_bits_retain(oflags),
-        nix::sys::stat::Mode::from_bits_retain(mode),
+        oflags,
+        mode,
     )?;
 
     // SAFETY: fd is obtained from a successful nix::fcntl::openat call
@@ -1191,8 +1191,8 @@ fn create_path<C: SeccompContext, Ugid: UidGidRAII>(
     req: &C,
     ruleset: &RuleSet,
     pathname_ptr: u64,
-    oflags: i32,
-    mode: u32,
+    oflags: nix::fcntl::OFlag,
+    mode: nix::sys::stat::Mode,
 ) -> Result<OwnedFd, SyscallError> {
     let (new_parent, name) = resolve_parent_at(req.pid(), libc::AT_FDCWD as u64, pathname_ptr)
         .with_context(|| "Failed to resolve parent path for creating a file")?;
@@ -1208,10 +1208,10 @@ fn create_path<C: SeccompContext, Ugid: UidGidRAII>(
     let fd = nix::fcntl::openat(
         Some(new_parent.fd().as_raw_fd()),
         name.as_c_str(),
-        nix::fcntl::OFlag::from_bits_retain(oflags)
+        oflags
             | nix::fcntl::OFlag::O_CREAT
             | nix::fcntl::OFlag::O_EXCL,
-        nix::sys::stat::Mode::from_bits_retain(mode),
+        mode,
     )?;
 
     // SAFETY: fd is obtained from a successful nix::fcntl::openat call
