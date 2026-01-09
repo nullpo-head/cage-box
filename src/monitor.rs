@@ -70,6 +70,7 @@ static EXTRA_SYSCALLS_TO_MONITOR: &[i32] = &[
     libc::SYS_link as i32,
     libc::SYS_open as i32,
     libc::SYS_openat as i32,
+    libc::SYS_openat2 as i32,
 ];
 
 /// Maximum extended attribute size from /usr/include/linux/limits.h
@@ -1098,6 +1099,13 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
                 mode,
             )?;
             Ok(NotifiedSyscallResult::Fd(fd))
+        }
+        // This syscall is implemented but not monitored yet, since we monitor
+        // this only in the interactive mode
+        libc::SYS_openat2 => {
+            // openat2 is complex to implement. We don't support it now.
+            debug!("openat2 is not implemented");
+            Err(SyscallError::Errno(Errno::EOPNOTSUPP))
         }
         _ => {
             return Err(SyscallError::Errno(Errno::EPERM));
