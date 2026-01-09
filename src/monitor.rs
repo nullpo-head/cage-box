@@ -1068,7 +1068,10 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
         // This syscall is implemented but not monitored yet, since we monitor
         // this only in the interactive mode
         libc::SYS_open => {
-            let fd = handle_open::<_, Ugid>(req, ruleset)?;
+            let pathname_ptr = req.arg(0);
+            let oflags = req.arg(1) as i32;
+            let mode = req.arg(2) as u32;
+            let fd = handle_open::<_, Ugid>(req, ruleset, pathname_ptr, oflags, mode)?;
             Ok(NotifiedSyscallResult::Fd(fd))
         }
         _ => {
@@ -1080,6 +1083,9 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
 fn handle_open<C: SeccompContext, Ugid: UidGidRAII>(
     req: C,
     ruleset: &RuleSet,
+    pathname_ptr: u64,
+    oflags: i32,
+    mode: u32,
 ) -> Result<OwnedFd, SyscallError> {
     const ALLOWED_FLAGS: i32 = libc::O_APPEND
         | libc::O_ASYNC
@@ -1103,31 +1109,30 @@ fn handle_open<C: SeccompContext, Ugid: UidGidRAII>(
         | libc::O_TRUNC
         | libc::O_WRONLY;
 
-    let oflags = req.arg(1);
-    if contains_any_bits(oflags, !(ALLOWED_FLAGS as u64)) {
+    if contains_any_bits(oflags, !(ALLOWED_FLAGS)) {
         debug!("{oflags:x} contains unsupported bits. Allowed bits: {ALLOWED_FLAGS:x}");
         return Err(SyscallError::Errno(Errno::EINVAL));
     }
-    if contains_all_bits(oflags, libc::O_TMPFILE as u64) {
+    if contains_all_bits(oflags, libc::O_TMPFILE) {
         error!("O_TMPFILE is not implemented");
         return Err(SyscallError::Errno(Errno::ENOSYS));
     }
 
-    let resolution_flag = if contains_all_bits(req.arg(1), libc::O_NOFOLLOW as u64) {
+    let resolution_flag = if contains_all_bits(oflags, libc::O_NOFOLLOW) {
         libc::AT_SYMLINK_NOFOLLOW
     } else {
         0
     };
 
-    let fd = match open_existing_path::<_, Ugid>(&req, ruleset, oflags, resolution_flag) {
+    let fd = match open_existing_path::<_, Ugid>(&req, ruleset, resolution_flag, pathname_ptr, oflags, mode) {
         Err(SyscallError::Errno(Errno::ENOENT))
-            if contains_all_bits(oflags, libc::O_CREAT as u64) =>
+            if contains_all_bits(oflags, libc::O_CREAT) =>
         {
-            match create_path::<_, Ugid>(&req, ruleset, oflags) {
+            match create_path::<_, Ugid>(&req, ruleset, pathname_ptr, oflags, mode) {
                 // If the file is created by another process after open_existing_path_at
                 // returned ENOENT, we try opening it again.
                 Err(SyscallError::Errno(Errno::EEXIST)) => {
-                    open_existing_path::<_, Ugid>(&req, ruleset, oflags, resolution_flag)
+                    open_existing_path::<_, Ugid>(&req, ruleset, resolution_flag, pathname_ptr, oflags, mode)
                 }
                 other => other,
             }
@@ -1141,20 +1146,22 @@ fn handle_open<C: SeccompContext, Ugid: UidGidRAII>(
 fn open_existing_path<C: SeccompContext, Ugid: UidGidRAII>(
     req: &C,
     ruleset: &RuleSet,
-    oflags: u64,
     resolution_flag: i32,
+    pathname_ptr: u64,
+    oflags: i32,
+    mode: u32,
 ) -> Result<OwnedFd, SyscallError> {
     let path = resolve_path_at_with_flags(
         req.pid(),
         libc::AT_FDCWD as u64,
-        req.arg(0),
+        pathname_ptr,
         resolution_flag as u64,
     );
 
     let path = path.with_context(|| "Failed to resolve path")?;
 
     let required_permission =
-        if contains_any_bits(oflags as i32, libc::O_RDWR | libc::O_WRONLY | libc::O_TRUNC) {
+        if contains_any_bits(oflags, libc::O_RDWR | libc::O_WRONLY | libc::O_TRUNC) {
             Permissions::WRITE
         } else {
             Permissions::READ
@@ -1170,8 +1177,8 @@ fn open_existing_path<C: SeccompContext, Ugid: UidGidRAII>(
     let fd = nix::fcntl::openat(
         None,
         path.path(),
-        nix::fcntl::OFlag::from_bits_retain(oflags as i32),
-        nix::sys::stat::Mode::from_bits_retain(req.arg(2) as u32),
+        nix::fcntl::OFlag::from_bits_retain(oflags),
+        nix::sys::stat::Mode::from_bits_retain(mode),
     )?;
 
     // SAFETY: fd is obtained from a successful nix::fcntl::openat call
@@ -1183,9 +1190,11 @@ fn open_existing_path<C: SeccompContext, Ugid: UidGidRAII>(
 fn create_path<C: SeccompContext, Ugid: UidGidRAII>(
     req: &C,
     ruleset: &RuleSet,
-    oflags: u64,
+    pathname_ptr: u64,
+    oflags: i32,
+    mode: u32,
 ) -> Result<OwnedFd, SyscallError> {
-    let (new_parent, name) = resolve_parent_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))
+    let (new_parent, name) = resolve_parent_at(req.pid(), libc::AT_FDCWD as u64, pathname_ptr)
         .with_context(|| "Failed to resolve parent path for creating a file")?;
 
     if !ruleset.allows_path(&new_parent, Permissions::WRITE) {
@@ -1199,10 +1208,10 @@ fn create_path<C: SeccompContext, Ugid: UidGidRAII>(
     let fd = nix::fcntl::openat(
         Some(new_parent.fd().as_raw_fd()),
         name.as_c_str(),
-        nix::fcntl::OFlag::from_bits_retain(oflags as i32)
+        nix::fcntl::OFlag::from_bits_retain(oflags)
             | nix::fcntl::OFlag::O_CREAT
             | nix::fcntl::OFlag::O_EXCL,
-        nix::sys::stat::Mode::from_bits_retain(req.arg(2) as u32),
+        nix::sys::stat::Mode::from_bits_retain(mode),
     )?;
 
     // SAFETY: fd is obtained from a successful nix::fcntl::openat call
