@@ -182,6 +182,45 @@ impl Drop for EffectiveUidGid {
     }
 }
 
+/// RAII structure for tests to guarantee that the original current working
+/// directory is restored on drop, and that another CurrentDirectoryGuard
+/// cannot be created while one is alive in another thread.
+#[cfg(test)]
+pub struct CurrentDirectoryGuard {
+    original_cwd: std::path::PathBuf,
+    _mutex_guard: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+static CD_GUARD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+impl CurrentDirectoryGuard {
+    pub fn new() -> Self {
+        let mutex_guard = CD_GUARD_LOCK
+            .lock()
+            .expect("CurrentDirectoryGuard mutex poisoned");
+        let original_cwd = std::env::current_dir()
+            .expect("failed to get current working directory");
+        Self { original_cwd, _mutex_guard: mutex_guard }
+    }
+
+    pub fn new_with_cwd<P: AsRef<std::path::Path>>(cwd: P) -> Self {
+        let guard = Self::new();
+        std::env::set_current_dir(&cwd)
+            .expect("failed to set current working directory");
+        guard
+    }
+}
+
+#[cfg(test)]
+impl Drop for CurrentDirectoryGuard {
+    fn drop(&mut self) {
+        std::env::set_current_dir(&self.original_cwd)
+            .expect("failed to restore original current working directory");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

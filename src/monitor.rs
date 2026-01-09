@@ -1240,6 +1240,7 @@ where
 mod tests {
     use super::*;
     use crate::rules::Rule;
+    use crate::sys_util::CurrentDirectoryGuard;
     use core::panic;
     use nix::errno::Errno;
     use nix::unistd::{Gid, getgid, getgroups};
@@ -1406,14 +1407,6 @@ mod tests {
         FakeUgidSetter::clear();
         assert!(handle_path_syscall::<_, FakeUgidSetter>(req, ruleset).is_ok());
         FakeUgidSetter::assert_rid_called();
-    }
-
-    // Ensure CWD is restored even if test panics
-    struct RestoreCwd(PathBuf);
-    impl Drop for RestoreCwd {
-        fn drop(&mut self) {
-            let _ = std::env::set_current_dir(&self.0);
-        }
     }
 
     fn allow_ruleset(paths: Vec<&Path>, perms: Permissions) -> RuleSet {
@@ -3788,11 +3781,7 @@ mod tests {
 
         let ruleset = allow_ruleset(vec![dir.path()], Permissions::READ);
 
-        // Save original CWD
-        let original_cwd = std::env::current_dir().unwrap();
-        std::env::set_current_dir(dir.path()).unwrap();
-
-        let _guard = RestoreCwd(original_cwd);
+        let _guard = CurrentDirectoryGuard::new_with_cwd(dir.path());
 
         // 1. Open "file"
         let rel_cstr = CString::new("file").unwrap();
@@ -3969,9 +3958,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
 
-        let original_cwd = std::env::current_dir().unwrap();
-        std::env::set_current_dir(dir.path()).unwrap();
-        let _guard = RestoreCwd(original_cwd);
+        let _guard = CurrentDirectoryGuard::new_with_cwd(dir.path());
 
         // 1. "./newfile"
         let file_path = dir.path().join("newfile");

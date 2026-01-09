@@ -354,6 +354,8 @@ impl Rule {
 
 #[cfg(test)]
 mod tests {
+    use crate::sys_util::CurrentDirectoryGuard;
+
     use super::*;
     use std::fs;
     use std::os::unix::fs::symlink;
@@ -515,9 +517,7 @@ mod tests {
             libs: vec![],
         };
 
-        // Ensure current dir is the temp root for relative path resolution
-        let saved_cwd = env::current_dir().unwrap();
-        env::set_current_dir(root).unwrap();
+        let _guard = CurrentDirectoryGuard::new_with_cwd(root);
 
         // Relative path canonicalization via allow_from_path
         let rules = Rule::allow_from_path(Permissions::READ, "rel/dir", &resolver).unwrap();
@@ -538,9 +538,6 @@ mod tests {
                 std::fs::canonicalize(&rel_link).unwrap()
             )]
         );
-
-        // restore cwd
-        env::set_current_dir(saved_cwd).unwrap();
     }
 
     #[test]
