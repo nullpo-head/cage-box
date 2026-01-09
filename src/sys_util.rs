@@ -200,15 +200,17 @@ impl CurrentDirectoryGuard {
         let mutex_guard = CD_GUARD_LOCK
             .lock()
             .expect("CurrentDirectoryGuard mutex poisoned");
-        let original_cwd = std::env::current_dir()
-            .expect("failed to get current working directory");
-        Self { original_cwd, _mutex_guard: mutex_guard }
+        let original_cwd =
+            std::env::current_dir().expect("failed to get current working directory");
+        Self {
+            original_cwd,
+            _mutex_guard: mutex_guard,
+        }
     }
 
     pub fn new_with_cwd<P: AsRef<std::path::Path>>(cwd: P) -> Self {
         let guard = Self::new();
-        std::env::set_current_dir(&cwd)
-            .expect("failed to set current working directory");
+        std::env::set_current_dir(&cwd).expect("failed to set current working directory");
         guard
     }
 }
