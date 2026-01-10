@@ -71,6 +71,9 @@ static EXTRA_SYSCALLS_TO_MONITOR: &[i32] = &[
     libc::SYS_open as i32,
     libc::SYS_openat as i32,
     libc::SYS_openat2 as i32,
+    libc::SYS_mkdir as i32,
+    libc::SYS_mkdirat as i32,
+    libc::SYS_rmdir as i32,
 ];
 
 /// Maximum extended attribute size from /usr/include/linux/limits.h
@@ -497,6 +500,72 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
         libseccomp::ScmpSyscall::from_raw_syscall(req.nr() as i32).get_name()
     );
     match req.nr() as i64 {
+        libc::SYS_mkdir => {
+            let (new_parent, name) =
+                resolve_parent_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))
+                    .with_context(|| "Failed to resolve parent path for mkdir")?;
+
+            if !ruleset.allows_path(&new_parent, Permissions::WRITE) {
+                return Err(SyscallError::Errno(Errno::EPERM));
+            }
+
+            let _ugid_guard = Ugid::set_eid_of(req.pid())?;
+            req.validate()?;
+
+            syscall_wrap(unsafe {
+                libc::syscall(
+                    libc::SYS_mkdirat,
+                    new_parent.fd().as_raw_fd(),
+                    name.as_ptr(),
+                    req.arg(1) as libc::mode_t,
+                )
+            })
+        }
+        libc::SYS_mkdirat => {
+            let (new_parent, name) = resolve_parent_at(req.pid(), req.arg(0), req.arg(1))
+                .with_context(|| "Failed to resolve parent path for mkdirat")?;
+
+            if !ruleset.allows_path(&new_parent, Permissions::WRITE) {
+                return Err(SyscallError::Errno(Errno::EPERM));
+            }
+
+            let _ugid_guard = Ugid::set_eid_of(req.pid())?;
+            req.validate()?;
+
+            syscall_wrap(unsafe {
+                libc::syscall(
+                    libc::SYS_mkdirat,
+                    new_parent.fd().as_raw_fd(),
+                    name.as_ptr(),
+                    req.arg(2) as libc::mode_t,
+                )
+            })
+        }
+        libc::SYS_rmdir => {
+            let target = resolve_path_at_with_flags(
+                req.pid(),
+                libc::AT_FDCWD as u64,
+                req.arg(0),
+                libc::AT_SYMLINK_NOFOLLOW as u64,
+            )?;
+            let (parent, name) = target.parent()?;
+
+            if !ruleset.allows_path(&parent, Permissions::WRITE) {
+                return Err(SyscallError::Errno(Errno::EPERM));
+            }
+
+            let _ugid_guard = Ugid::set_eid_of(req.pid())?;
+            req.validate()?;
+
+            syscall_wrap(unsafe {
+                libc::syscall(
+                    libc::SYS_unlinkat,
+                    parent.fd().as_raw_fd(),
+                    name.as_ptr(),
+                    libc::AT_REMOVEDIR,
+                )
+            })
+        }
         libc::SYS_utime => {
             let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
             if !ruleset.allows_path(&path, Permissions::WRITE) {
@@ -4283,6 +4352,164 @@ mod tests {
             assert_eq!(content, "relative content");
         } else {
             panic!("Expected Fd result for '../file', got {:?}", result);
+        }
+    }
+
+    #[test]
+    fn mkdir_allowed_path_creates_directory() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("new_dir");
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_mkdir as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg(0o755u64);
+
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+        assert!(path.is_dir());
+    }
+
+    #[test]
+    fn mkdir_denied_path_returns_eperm() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("new_dir");
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_mkdir as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg(0o755u64);
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &RuleSet::default()) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn mkdir_invalid_notification_returns_eperm() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("new_dir");
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_mkdir as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg(0o755u64)
+            .deny_validation();
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn mkdirat_allowed_path_creates_directory() {
+        let dir = tempdir().unwrap();
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let rel_cstr = CString::new("new_dir").unwrap();
+        let new_dir_path = dir.path().join("new_dir");
+
+        let mut req = FakeSeccompReq::new(libc::SYS_mkdirat as i32);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(0o755u64);
+
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+        assert!(new_dir_path.is_dir());
+    }
+
+    #[test]
+    fn mkdirat_denied_path_returns_eperm() {
+        let dir = tempdir().unwrap();
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let rel_cstr = CString::new("new_dir").unwrap();
+        let new_dir_path = dir.path().join("new_dir");
+
+        let mut req = FakeSeccompReq::new(libc::SYS_mkdirat as i32);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(0o755u64);
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &RuleSet::default()) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+        assert!(!new_dir_path.exists());
+    }
+
+    #[test]
+    fn mkdirat_invalid_notification_returns_eperm() {
+        let dir = tempdir().unwrap();
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let rel_cstr = CString::new("new_dir").unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_mkdirat as i32);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(0o755u64)
+            .deny_validation();
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn rmdir_allowed_path_removes_directory() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("to_remove");
+        fs::create_dir(&path).unwrap();
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_rmdir as i32);
+        req.push_arg(path_cstr.as_ptr());
+
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn rmdir_denied_path_returns_eperm() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("to_remove");
+        fs::create_dir(&path).unwrap();
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_rmdir as i32);
+        req.push_arg(path_cstr.as_ptr());
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &RuleSet::default()) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn rmdir_invalid_notification_returns_eperm() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("to_remove");
+        fs::create_dir(&path).unwrap();
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_rmdir as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .deny_validation();
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
         }
     }
 }
