@@ -268,3 +268,41 @@ fn integration_rule_file_chmod_sequence() {
         assert_ne!(mode_c, 0o777, "file_c should remain unchanged");
     });
 }
+
+#[test]
+fn integration_seccomp_openat_cat() {
+    run_with_timeout(Duration::from_secs(3), || {
+        let bin = bin_path();
+
+        let dir = tempdir().expect("create tempdir");
+        let file_path = dir.path().join("seccomp_test.txt");
+        let mut f = File::create(&file_path).expect("create file");
+        const EXPECTED_CONTENT: &str = "seccomp-openat-test";
+        write!(f, "{}", EXPECTED_CONTENT).expect("write file");
+
+        let out = Command::new(&bin)
+            .args(&[
+                "--seccomp-all-syscalls",
+                "--allow-path",
+                "%system_bins@rx",
+                "--allow-path",
+                "%system_libs@r",
+                "--allow-path",
+                file_path.to_str().unwrap(),
+                "--",
+                "/bin/cat",
+                file_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("failed to run cage-box");
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "expected success, got stderr: {}",
+            stderr
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(stdout, EXPECTED_CONTENT, "expected file contents");
+    });
+}
