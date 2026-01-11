@@ -85,7 +85,7 @@ pub trait Policy: Send + Sync {
 
     fn get_allowed_perms(&self, path: &FdBackedPath) -> Permissions;
 
-    fn allows_broader_permissions(&self, base: &FdBackedPath, comparer: &FdBackedPath) -> bool {
+    fn left_allows_right_permissions(&self, base: &FdBackedPath, comparer: &FdBackedPath) -> bool {
         let perm_base = self.get_allowed_perms(base);
         let perm_comparer = self.get_allowed_perms(comparer);
         perm_base.contains(perm_comparer)
@@ -280,8 +280,8 @@ fn resolve_path_at_with_flags(
         return Err(SyscallError::Errno(Errno::EOPNOTSUPP));
     }
 
-    let (path, fd_backed_path_flag) =
-        construct_pathbuf(pid, dirfd, pathname_ptr, flags).inspect_err(|e| {
+    let (path, fd_backed_path_flag) = construct_pathbuf(pid, dirfd, pathname_ptr, flags)
+        .inspect_err(|e| {
             debug!("Failed to construct a path due to {e:?}");
         })?;
     Ok(FdBackedPath::open(&path, fd_backed_path_flag)?)
@@ -1134,7 +1134,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             if !policy.allows_path(&new_parent, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
-            if !policy.allows_broader_permissions(&old_path, &new_parent) {
+            if !policy.left_allows_right_permissions(&old_path, &new_parent) {
                 return Err(SyscallError::Errno(Errno::EXDEV));
             }
 

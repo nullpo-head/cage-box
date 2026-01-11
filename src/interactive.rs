@@ -402,7 +402,7 @@ mod tests {
         assert!(policy.allows_path(&fd_target, Permissions::READ));
 
         // Now check broader permissions: base(READ) vs target(READ) -> True
-        assert!(policy.allows_broader_permissions(&fd_base, &fd_target));
+        assert!(policy.left_allows_right_permissions(&fd_base, &fd_target));
     }
 
     #[test]

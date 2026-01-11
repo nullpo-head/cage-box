@@ -700,7 +700,7 @@ mod tests {
     }
 
     #[test]
-    fn test_allows_broader_permission_superset_perms() {
+    fn test_left_allows_right_permissions_superset_perms() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
         let base_dir = root.join("base");
@@ -726,11 +726,11 @@ mod tests {
         let base_fd = FdBackedPath::open(&base_file, FdBackedPathFlags::NONE).unwrap();
         let compare_fd = FdBackedPath::open(&compare_file, FdBackedPathFlags::NONE).unwrap();
 
-        assert!(ruleset.allows_broader_permissions(&base_fd, &compare_fd));
+        assert!(ruleset.left_allows_right_permissions(&base_fd, &compare_fd));
     }
 
     #[test]
-    fn test_allows_broader_permission_missing_permission() {
+    fn test_left_allows_right_permissions_missing_permission() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
         let base_dir = root.join("base");
@@ -756,11 +756,11 @@ mod tests {
         let base_fd = FdBackedPath::open(&base_file, FdBackedPathFlags::NONE).unwrap();
         let compare_fd = FdBackedPath::open(&compare_file, FdBackedPathFlags::NONE).unwrap();
 
-        assert!(!ruleset.allows_broader_permissions(&base_fd, &compare_fd));
+        assert!(!ruleset.left_allows_right_permissions(&base_fd, &compare_fd));
     }
 
     #[test]
-    fn test_allows_broader_permission_combines_multiple_rules() {
+    fn test_left_allows_right_permissions_combines_multiple_rules() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
         let parent_dir = root.join("parent");
@@ -782,6 +782,6 @@ mod tests {
         let parent_fd = FdBackedPath::open(&parent_file, FdBackedPathFlags::NONE).unwrap();
         let nested_fd = FdBackedPath::open(&nested_file, FdBackedPathFlags::NONE).unwrap();
 
-        assert!(ruleset.allows_broader_permissions(&nested_fd, &parent_fd));
+        assert!(ruleset.left_allows_right_permissions(&nested_fd, &parent_fd));
     }
 }
