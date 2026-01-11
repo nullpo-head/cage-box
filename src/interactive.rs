@@ -15,6 +15,7 @@
  **/
 
 use crate::monitor::Policy;
+use crate::rule_language::FileRuleExporter;
 use crate::rules::{FdBackedPath, Permissions, Rule, RuleSet};
 use std::collections::HashSet;
 use std::io::{self, Write};
@@ -146,17 +147,37 @@ pub struct InteractivePolicy<P> {
     base_rules: RuleSet,
     state: Mutex<InteractiveState>,
     prompt: P,
+    exporter: Option<FileRuleExporter>,
 }
 
 impl<P: UserPrompt> InteractivePolicy<P> {
     pub fn new(base_rules: RuleSet, prompt: P) -> Self {
         Self {
             base_rules,
+
             state: Mutex::new(InteractiveState {
                 dynamic_rules: RuleSet::default(),
+
                 denied_cache: HashSet::new(),
             }),
+
             prompt,
+
+            exporter: None,
+        }
+    }
+
+    pub fn set_exporter(&mut self, exporter: FileRuleExporter) {
+        self.exporter = Some(exporter);
+    }
+
+    fn export_rules(&self, state: &InteractiveState) {
+        if let Some(exporter) = &self.exporter {
+            let mut combined = self.base_rules.clone();
+            combined.rules.extend(state.dynamic_rules.rules.clone());
+            if let Err(e) = exporter.export(&combined) {
+                eprintln!("Failed to export rules: {:?}", e);
+            }
         }
     }
 }
@@ -203,6 +224,7 @@ impl<P: UserPrompt> Policy for InteractivePolicy<P> {
         match decision {
             Decision::Allow(rule) => {
                 state.dynamic_rules.rules.push(rule);
+                self.export_rules(&state);
                 true
             }
             Decision::Deny(p, perms) => {

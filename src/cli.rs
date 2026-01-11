@@ -78,6 +78,15 @@ pub struct Cli {
     )]
     pub rule_file: Option<PathBuf>,
 
+    #[arg(
+        long = "output-rule-file",
+        short = 'o',
+        value_name = "FILE",
+        help = "Save the effective ruleset to a cbx file",
+        value_parser = clap::value_parser!(PathBuf)
+    )]
+    pub output_rule_file: Option<PathBuf>,
+
     #[arg(name = "COMMAND", help = "The command to execute in the sandbox")]
     pub command: String,
     pub args: Vec<String>,

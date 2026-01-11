@@ -37,7 +37,7 @@ mod sys_util;
 use crate::cli::Cli;
 use crate::interactive::{InteractivePolicy, TerminalPrompt};
 use crate::monitor::{setup_seccomp_filter, start_monitoring};
-use crate::rule_language::load_rule_file;
+use crate::rule_language::{FileRuleExporter, load_rule_file, save_rule_file};
 use crate::rules::{Rule, RuleSet, SystemResolver};
 use crate::sys_util::create_unix_socketpair;
 
@@ -74,6 +74,12 @@ fn main() -> Result<()> {
         ruleset.rules.extend(rules_vec);
     }
     info!("Ruleset: {:?}", ruleset);
+
+    if let Some(output_path) = &args.output_rule_file {
+        if let Err(e) = save_rule_file(output_path, &ruleset) {
+            error!("Failed to save initial rule file: {:?}", e);
+        }
+    }
 
     let (uxsock_parent, uxsock_child) =
         create_unix_socketpair().with_context(|| "Failed to create Unix socket pair")?;
@@ -137,7 +143,10 @@ fn main() -> Result<()> {
         .with_context(|| "No notification fd was sent from the child")?;
 
     if args.interactive {
-        let policy = InteractivePolicy::new(ruleset.clone(), TerminalPrompt::new());
+        let mut policy = InteractivePolicy::new(ruleset.clone(), TerminalPrompt::new());
+        if let Some(path) = args.output_rule_file {
+            policy.set_exporter(FileRuleExporter::new(path));
+        }
         start_monitoring(notif_fd, policy);
     } else {
         start_monitoring(notif_fd, ruleset.clone());
