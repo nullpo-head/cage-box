@@ -1131,6 +1131,9 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             let (new_parent, name) =
                 resolve_parent_at(req.pid(), libc::AT_FDCWD as u64, req.arg(1))?;
 
+            if !policy.allows_path(&old_path, Permissions::READ) {
+                return Err(SyscallError::Errno(Errno::EPERM));
+            }
             if !policy.allows_path(&new_parent, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
@@ -3748,7 +3751,7 @@ mod tests {
 
         let ruleset_deny = RuleSet {
             rules: vec![
-                Rule::Allow(Permissions::WRITE, src_canon),
+                Rule::Allow(Permissions::READ, src_canon),
                 Rule::Allow(Permissions::READ | Permissions::WRITE, broader_canon),
             ],
         };
