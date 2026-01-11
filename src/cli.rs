@@ -90,6 +90,13 @@ pub struct Cli {
         help = "Monitor all implemented syscalls with seccomp, including ones that Landlock can cover"
     )]
     pub seccomp_all_syscalls: bool,
+
+    #[arg(
+        long = "interactive",
+        short = 'i',
+        help = "Enable interactive mode to ask users for permission when a rule is not found"
+    )]
+    pub interactive: bool,
 }
 
 #[cfg(test)]

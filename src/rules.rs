@@ -25,8 +25,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
+use crate::monitor::Policy;
+
 bitflags! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct Permissions: u32 {
         const READ = 1 << 0;
         const WRITE = 1 << 1;
@@ -180,17 +182,6 @@ impl RuleSet {
         false
     }
 
-    /// Returns if `path_base` has all permissions `path_comparer` has.
-    pub fn allows_broader_permission(
-        &self,
-        path_base: &FdBackedPath,
-        path_comparer: &FdBackedPath,
-    ) -> bool {
-        let perm_base = self.get_allowed_perms(path_base);
-        let perm_comparer = self.get_allowed_perms(path_comparer);
-        perm_base.contains(perm_comparer)
-    }
-
     fn get_allowed_perms(&self, path: &FdBackedPath) -> Permissions {
         let mut result = Permissions::empty();
         let destination = match path.destination() {
@@ -201,6 +192,16 @@ impl RuleSet {
             result.set(rule.get_allowed_perms(&destination), true);
         }
         result
+    }
+}
+
+impl Policy for RuleSet {
+    fn allows_path(&self, path: &FdBackedPath, perms: Permissions) -> bool {
+        self.allows_path(path, perms)
+    }
+
+    fn get_allowed_perms(&self, path: &FdBackedPath) -> Permissions {
+        self.get_allowed_perms(path)
     }
 }
 
@@ -720,7 +721,7 @@ mod tests {
         let base_fd = FdBackedPath::open(&base_file, FdBackedPathFlags::NONE).unwrap();
         let compare_fd = FdBackedPath::open(&compare_file, FdBackedPathFlags::NONE).unwrap();
 
-        assert!(ruleset.allows_broader_permission(&base_fd, &compare_fd));
+        assert!(ruleset.allows_broader_permissions(&base_fd, &compare_fd));
     }
 
     #[test]
@@ -750,7 +751,7 @@ mod tests {
         let base_fd = FdBackedPath::open(&base_file, FdBackedPathFlags::NONE).unwrap();
         let compare_fd = FdBackedPath::open(&compare_file, FdBackedPathFlags::NONE).unwrap();
 
-        assert!(!ruleset.allows_broader_permission(&base_fd, &compare_fd));
+        assert!(!ruleset.allows_broader_permissions(&base_fd, &compare_fd));
     }
 
     #[test]
@@ -776,6 +777,6 @@ mod tests {
         let parent_fd = FdBackedPath::open(&parent_file, FdBackedPathFlags::NONE).unwrap();
         let nested_fd = FdBackedPath::open(&nested_file, FdBackedPathFlags::NONE).unwrap();
 
-        assert!(ruleset.allows_broader_permission(&nested_fd, &parent_fd));
+        assert!(ruleset.allows_broader_permissions(&nested_fd, &parent_fd));
     }
 }

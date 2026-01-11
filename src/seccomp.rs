@@ -424,12 +424,12 @@ mod tests {
     use libseccomp::ScmpNotifResp;
     use log::{debug, error};
     use nix::sys::signal;
-    use nix::sys::wait::{waitpid, WaitStatus};
+    use nix::sys::wait::{WaitStatus, waitpid};
     use nix::unistd::{ForkResult, fork, getpid};
     use nix::{libc, unistd};
-    use std::io::Write;
     use std::ffi::CString;
     use std::fs::File;
+    use std::io::Write;
     use std::os::fd::{AsFd, AsRawFd};
     use std::os::unix::ffi::OsStrExt;
     use std::process::exit;
@@ -812,8 +812,8 @@ mod tests {
                 let notif_fd = receiver.recv_fd().unwrap().pop().unwrap();
                 receiver.ping().unwrap();
 
-                let req =
-                    ScmpNotifReq::receive(notif_fd.as_raw_fd()).expect("parent receive seccomp notif");
+                let req = ScmpNotifReq::receive(notif_fd.as_raw_fd())
+                    .expect("parent receive seccomp notif");
                 assert_eq!(req.data.syscall.get_name().unwrap().as_str(), "openat");
                 let file_to_inject = File::open(temp.path()).expect("open temp file for injection");
 
@@ -841,8 +841,7 @@ mod tests {
                 if let Some(rest) = trimmed.strip_prefix("ok ") {
                     let child_fd: i32 = rest.parse().expect("parse child fd");
                     assert_eq!(
-                        child_fd,
-                        injected_fd,
+                        child_fd, injected_fd,
                         "returned fd from addfd should match child's fd"
                     );
                 } else {
@@ -889,13 +888,7 @@ mod tests {
                 }
 
                 let mut buf = [0u8; 64];
-                let n = unsafe {
-                    libc::read(
-                        fd,
-                        buf.as_mut_ptr() as *mut libc::c_void,
-                        buf.len(),
-                    )
-                };
+                let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
                 if n < 0 {
                     let msg = format!("err read {}", Errno::last_raw());
                     let _ = unistd::write(&msg_w, msg.as_bytes());

@@ -26,6 +26,7 @@ use std::{
 };
 
 mod cli;
+mod interactive;
 mod landlock;
 mod monitor;
 mod rule_language;
@@ -34,6 +35,7 @@ mod seccomp;
 mod sys_util;
 
 use crate::cli::Cli;
+use crate::interactive::{InteractivePolicy, TerminalPrompt};
 use crate::monitor::{setup_seccomp_filter, start_monitoring};
 use crate::rule_language::load_rule_file;
 use crate::rules::{Rule, RuleSet, SystemResolver};
@@ -85,7 +87,7 @@ fn main() -> Result<()> {
             drop(uxsock_parent);
             let sandbox_result: Result<_> = {
                 landlock::apply(&ruleset).with_context(|| "Failed to apply sandbox rules")?;
-                let notif_fd = setup_seccomp_filter(args.seccomp_all_syscalls)
+                let notif_fd = setup_seccomp_filter(args.seccomp_all_syscalls || args.interactive)
                     .with_context(|| "Failed to set up seccomp filter")?;
                 uxsock_child
                     .send_fd(notif_fd)
@@ -134,7 +136,12 @@ fn main() -> Result<()> {
         .pop()
         .with_context(|| "No notification fd was sent from the child")?;
 
-    start_monitoring(notif_fd, ruleset.clone());
+    if args.interactive {
+        let policy = InteractivePolicy::new(ruleset.clone(), TerminalPrompt::new());
+        start_monitoring(notif_fd, policy);
+    } else {
+        start_monitoring(notif_fd, ruleset.clone());
+    }
 
     // Let the child do exec
     uxsock_parent.ping()?;

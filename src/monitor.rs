@@ -31,7 +31,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::rules::{FdBackedPath, FdBackedPathFlags, Permissions, RuleSet};
+use crate::rules::{FdBackedPath, FdBackedPathFlags, Permissions};
 use crate::seccomp::{
     self, PeekError, ProcessMemory, copy_process_bytes, copy_process_path, copy_process_string,
     copy_process_struct, get_process_credentials, get_process_cwd, get_process_fd_path,
@@ -62,8 +62,9 @@ static DEFAULT_SYSCALLS_TO_MONITOR: &[i32] = &[
     libc::SYS_utimensat as i32,
 ];
 
-/// Syscalls that are implemented in the monitor but disabled by default,
-/// intended for debugging.
+/// Extra syscalls that Lnadlock covers but Cage Box monitor in the interactive
+/// mode to detect file path access.  An opt-in CLI parameter also enables
+/// monitoring of these syscalls.
 static EXTRA_SYSCALLS_TO_MONITOR: &[i32] = &[
     libc::SYS_unlink as i32,
     libc::SYS_unlinkat as i32,
@@ -78,6 +79,18 @@ static EXTRA_SYSCALLS_TO_MONITOR: &[i32] = &[
 
 /// Maximum extended attribute size from /usr/include/linux/limits.h
 const XATTR_SIZE_LIMIT: usize = 65536;
+
+pub trait Policy: Send + Sync {
+    fn allows_path(&self, path: &FdBackedPath, perms: Permissions) -> bool;
+
+    fn get_allowed_perms(&self, path: &FdBackedPath) -> Permissions;
+
+    fn allows_broader_permissions(&self, base: &FdBackedPath, comparer: &FdBackedPath) -> bool {
+        let perm_base = self.get_allowed_perms(base);
+        let perm_comparer = self.get_allowed_perms(comparer);
+        perm_base.contains(perm_comparer)
+    }
+}
 
 /// Sets up the seccomp notification filter and returns the notification file
 /// descriptor of the installed filter. When `monitor_all_syscalls` is true,
@@ -95,19 +108,19 @@ pub fn setup_seccomp_filter(monitor_all_syscalls: bool) -> Result<RawFd> {
 }
 
 /// Starts a background thread to monitor and hadle seccomp notifications.
-pub fn start_monitoring(notif_fd: OwnedFd, ruleset: RuleSet) {
+pub fn start_monitoring(notif_fd: OwnedFd, policy: impl Policy + 'static) {
     let _ = std::thread::spawn(move || {
         if is_self_ugid_switchable().expect("Failed to test uid/gid switchability") {
             debug!("The monitor thread can switch its effective uid/gid");
-            start_monitoring_inner::<EffectiveUidGid>(notif_fd, ruleset);
+            start_monitoring_inner::<EffectiveUidGid>(notif_fd, policy);
         } else {
             debug!("The monitor thread cannot switch its effective uid/gid");
-            start_monitoring_inner::<UgidNoOp>(notif_fd, ruleset);
+            start_monitoring_inner::<UgidNoOp>(notif_fd, policy);
         }
     });
 }
 
-fn start_monitoring_inner<U: UidGidRAII>(notif_fd: OwnedFd, ruleset: RuleSet) {
+fn start_monitoring_inner<U: UidGidRAII>(notif_fd: OwnedFd, policy: impl Policy) {
     let memory_warning_shown = Mutex::new(HashSet::<u32>::new());
     monitor_seccomp_notifications(notif_fd.as_fd(), |req| {
         let req = ScmpNotifReqContext {
@@ -116,7 +129,7 @@ fn start_monitoring_inner<U: UidGidRAII>(notif_fd: OwnedFd, ruleset: RuleSet) {
         };
         debug!("Received seccomp notification: {:?}", req);
 
-        let syscall_result = handle_path_syscall::<_, U>(&req, &ruleset);
+        let syscall_result = handle_path_syscall::<_, U>(&req, &policy);
 
         // If the emulated system call needs to return a FD, inject the result FD and send it to the target atomically.
         if let Ok(NotifiedSyscallResult::Fd(fd)) = &syscall_result {
@@ -493,7 +506,7 @@ enum NotifiedSyscallResult {
 
 fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
     req: C,
-    ruleset: &RuleSet,
+    policy: &impl Policy,
 ) -> SysResult<NotifiedSyscallResult> {
     debug!(
         "handling syscall {:?}",
@@ -505,7 +518,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
                 resolve_parent_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))
                     .with_context(|| "Failed to resolve parent path for mkdir")?;
 
-            if !ruleset.allows_path(&new_parent, Permissions::WRITE) {
+            if !policy.allows_path(&new_parent, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
@@ -525,7 +538,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             let (new_parent, name) = resolve_parent_at(req.pid(), req.arg(0), req.arg(1))
                 .with_context(|| "Failed to resolve parent path for mkdirat")?;
 
-            if !ruleset.allows_path(&new_parent, Permissions::WRITE) {
+            if !policy.allows_path(&new_parent, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
@@ -550,7 +563,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             )?;
             let (parent, name) = target.parent()?;
 
-            if !ruleset.allows_path(&parent, Permissions::WRITE) {
+            if !policy.allows_path(&parent, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
@@ -568,7 +581,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
         }
         libc::SYS_utime => {
             let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
-            if !ruleset.allows_path(&path, Permissions::WRITE) {
+            if !policy.allows_path(&path, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
@@ -606,7 +619,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
         }
         libc::SYS_utimes => {
             let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
-            if !ruleset.allows_path(&path, Permissions::WRITE) {
+            if !policy.allows_path(&path, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
@@ -649,7 +662,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
         libc::SYS_futimesat => {
             let dirfd = req.arg(0);
             let path = resolve_path_at(req.pid(), dirfd, req.arg(1))?;
-            if !ruleset.allows_path(&path, Permissions::WRITE) {
+            if !policy.allows_path(&path, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
@@ -715,7 +728,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             }
 
             let path = resolve_path_at_with_flags(req.pid(), dirfd, pathname_ptr, flags as u64)?;
-            if !ruleset.allows_path(&path, Permissions::WRITE) {
+            if !policy.allows_path(&path, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
@@ -734,7 +747,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
         }
         libc::SYS_chmod => {
             let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
-            if !ruleset.allows_path(&path, Permissions::WRITE) {
+            if !policy.allows_path(&path, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
@@ -753,7 +766,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
         libc::SYS_fchmodat => {
             let dirfd = req.arg(0);
             let path = resolve_path_at(req.pid(), dirfd, req.arg(1))?;
-            if !ruleset.allows_path(&path, Permissions::WRITE) {
+            if !policy.allows_path(&path, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
@@ -777,7 +790,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             let flags = req.arg(3);
             let path = resolve_path_at_with_flags(req.pid(), dirfd, req.arg(1), flags)?;
 
-            if !ruleset.allows_path(&path, Permissions::WRITE) {
+            if !policy.allows_path(&path, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
@@ -796,7 +809,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
         }
         libc::SYS_chown => {
             let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
-            if !ruleset.allows_path(&path, Permissions::WRITE) {
+            if !policy.allows_path(&path, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
@@ -821,7 +834,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
                 libc::AT_SYMLINK_NOFOLLOW as u64,
             )?;
 
-            if !ruleset.allows_path(&path, Permissions::WRITE) {
+            if !policy.allows_path(&path, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
@@ -840,7 +853,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
         }
         libc::SYS_fchownat => {
             let path = resolve_path_at_with_flags(req.pid(), req.arg(0), req.arg(1), req.arg(4))?;
-            if !ruleset.allows_path(&path, Permissions::WRITE) {
+            if !policy.allows_path(&path, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
@@ -859,7 +872,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
         }
         libc::SYS_access => {
             let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
-            if !ruleset.allows_path(&path, Permissions::empty()) {
+            if !policy.allows_path(&path, Permissions::empty()) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
@@ -882,7 +895,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
         libc::SYS_faccessat => {
             let dirfd = req.arg(0);
             let path = resolve_path_at(req.pid(), dirfd, req.arg(1))?;
-            if !ruleset.allows_path(&path, Permissions::empty()) {
+            if !policy.allows_path(&path, Permissions::empty()) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
@@ -916,7 +929,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
                 return Err(SyscallError::Errno(Errno::EOPNOTSUPP));
             }
             let path = resolve_path_at_with_flags(req.pid(), dirfd, pathname, flags)?;
-            if !ruleset.allows_path(&path, Permissions::empty()) {
+            if !policy.allows_path(&path, Permissions::empty()) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
@@ -936,7 +949,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
         }
         libc::SYS_truncate => {
             let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
-            if !ruleset.allows_path(&path, Permissions::WRITE) {
+            if !policy.allows_path(&path, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
@@ -954,7 +967,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
         }
         libc::SYS_setxattr => {
             let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
-            if !ruleset.allows_path(&path, Permissions::WRITE) {
+            if !policy.allows_path(&path, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
@@ -996,7 +1009,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
         }
         libc::SYS_stat => {
             let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
-            if !ruleset.allows_path(&path, Permissions::empty()) {
+            if !policy.allows_path(&path, Permissions::empty()) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
@@ -1029,7 +1042,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             }
 
             let path = resolve_path_at_with_flags(req.pid(), dirfd, pathname, flags)?;
-            if !ruleset.allows_path(&path, Permissions::empty()) {
+            if !policy.allows_path(&path, Permissions::empty()) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
@@ -1055,7 +1068,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             )?;
             let (parent, name) = target.parent()?;
 
-            if !ruleset.allows_path(&parent, Permissions::WRITE) {
+            if !policy.allows_path(&parent, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
@@ -1089,7 +1102,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
 
             let (parent, name) = target.parent()?;
 
-            if !ruleset.allows_path(&parent, Permissions::WRITE) {
+            if !policy.allows_path(&parent, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
@@ -1115,10 +1128,10 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             let (new_parent, name) =
                 resolve_parent_at(req.pid(), libc::AT_FDCWD as u64, req.arg(1))?;
 
-            if !ruleset.allows_path(&new_parent, Permissions::WRITE) {
+            if !policy.allows_path(&new_parent, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
-            if !ruleset.allows_broader_permission(&old_path, &new_parent) {
+            if !policy.allows_broader_permissions(&old_path, &new_parent) {
                 return Err(SyscallError::Errno(Errno::EXDEV));
             }
 
@@ -1144,7 +1157,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             let mode = nix::sys::stat::Mode::from_bits_retain(req.arg(2) as u32);
             let fd = handle_open::<_, Ugid>(
                 req,
-                ruleset,
+                policy,
                 libc::AT_FDCWD as u64,
                 pathname_ptr,
                 oflags,
@@ -1159,14 +1172,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             let pathname_ptr = req.arg(1);
             let oflags = nix::fcntl::OFlag::from_bits_retain(req.arg(2) as i32);
             let mode = nix::sys::stat::Mode::from_bits_retain(req.arg(3) as u32);
-            let fd = handle_open::<_, Ugid>(
-                req,
-                ruleset,
-                dirfd,
-                pathname_ptr,
-                oflags,
-                mode,
-            )?;
+            let fd = handle_open::<_, Ugid>(req, policy, dirfd, pathname_ptr, oflags, mode)?;
             Ok(NotifiedSyscallResult::Fd(fd))
         }
         // This syscall is implemented but not monitored yet, since we monitor
@@ -1184,7 +1190,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
 
 fn handle_open<C: SeccompContext, Ugid: UidGidRAII>(
     req: C,
-    ruleset: &RuleSet,
+    policy: &impl Policy,
     dirfd: u64,
     pathname_ptr: u64,
     oflags: nix::fcntl::OFlag,
@@ -1232,7 +1238,7 @@ fn handle_open<C: SeccompContext, Ugid: UidGidRAII>(
 
     let fd = match open_existing_path::<_, Ugid>(
         &req,
-        ruleset,
+        policy,
         resolution_flag,
         dirfd,
         pathname_ptr,
@@ -1240,12 +1246,12 @@ fn handle_open<C: SeccompContext, Ugid: UidGidRAII>(
         mode,
     ) {
         Err(SyscallError::Errno(Errno::ENOENT)) if oflags.contains(nix::fcntl::OFlag::O_CREAT) => {
-            match create_path::<_, Ugid>(&req, ruleset, dirfd, pathname_ptr, oflags, mode) {
+            match create_path::<_, Ugid>(&req, policy, dirfd, pathname_ptr, oflags, mode) {
                 // If the file is created by another process after open_existing_path_at
                 // returned ENOENT, we try opening it again.
                 Err(SyscallError::Errno(Errno::EEXIST)) => open_existing_path::<_, Ugid>(
                     &req,
-                    ruleset,
+                    policy,
                     resolution_flag,
                     dirfd,
                     pathname_ptr,
@@ -1263,7 +1269,7 @@ fn handle_open<C: SeccompContext, Ugid: UidGidRAII>(
 
 fn open_existing_path<C: SeccompContext, Ugid: UidGidRAII>(
     req: &C,
-    ruleset: &RuleSet,
+    policy: &impl Policy,
     resolution_flag: i32,
     dirfd: u64,
     pathname_ptr: u64,
@@ -1282,7 +1288,7 @@ fn open_existing_path<C: SeccompContext, Ugid: UidGidRAII>(
         Permissions::READ
     };
 
-    if !ruleset.allows_path(&path, required_permission) {
+    if !policy.allows_path(&path, required_permission) {
         return Err(SyscallError::Errno(Errno::EPERM));
     }
 
@@ -1299,7 +1305,7 @@ fn open_existing_path<C: SeccompContext, Ugid: UidGidRAII>(
 
 fn create_path<C: SeccompContext, Ugid: UidGidRAII>(
     req: &C,
-    ruleset: &RuleSet,
+    policy: &impl Policy,
     dirfd: u64,
     pathname_ptr: u64,
     oflags: nix::fcntl::OFlag,
@@ -1308,7 +1314,7 @@ fn create_path<C: SeccompContext, Ugid: UidGidRAII>(
     let (new_parent, name) = resolve_parent_at(req.pid(), dirfd, pathname_ptr)
         .with_context(|| "Failed to resolve parent path for creating a file")?;
 
-    if !ruleset.allows_path(&new_parent, Permissions::WRITE) {
+    if !policy.allows_path(&new_parent, Permissions::WRITE) {
         debug!("Creating a file for {name:?} for {new_parent:?} is not permitted by the ruleset");
         return Err(SyscallError::Errno(Errno::EPERM));
     }
@@ -1357,7 +1363,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rules::Rule;
+    use crate::rules::{Rule, RuleSet};
     use crate::sys_util::CurrentDirectoryGuard;
     use core::panic;
     use nix::errno::Errno;
@@ -4363,8 +4369,7 @@ mod tests {
         let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
 
         let mut req = FakeSeccompReq::new(libc::SYS_mkdir as i32);
-        req.push_arg(path_cstr.as_ptr())
-            .push_arg(0o755u64);
+        req.push_arg(path_cstr.as_ptr()).push_arg(0o755u64);
 
         handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
         assert!(path.is_dir());
@@ -4377,8 +4382,7 @@ mod tests {
         let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
 
         let mut req = FakeSeccompReq::new(libc::SYS_mkdir as i32);
-        req.push_arg(path_cstr.as_ptr())
-            .push_arg(0o755u64);
+        req.push_arg(path_cstr.as_ptr()).push_arg(0o755u64);
 
         match handle_path_syscall::<_, UgidNoOp>(&req, &RuleSet::default()) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
@@ -4504,8 +4508,7 @@ mod tests {
         let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
 
         let mut req = FakeSeccompReq::new(libc::SYS_rmdir as i32);
-        req.push_arg(path_cstr.as_ptr())
-            .deny_validation();
+        req.push_arg(path_cstr.as_ptr()).deny_validation();
 
         match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
