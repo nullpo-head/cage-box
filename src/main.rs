@@ -15,7 +15,7 @@
  **/
 use anyhow::{Context, Result};
 use clap::Parser;
-use log::{debug, error, info};
+use log::{debug, error};
 use nix::{
     sys::wait::{WaitStatus, waitpid},
     unistd,
