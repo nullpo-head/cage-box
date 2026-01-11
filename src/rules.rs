@@ -15,7 +15,7 @@
  **/
 use anyhow::{Context, Result, anyhow, bail};
 use bitflags::bitflags;
-use log::debug;
+use log::{debug, trace};
 use nix::NixPath;
 use std::cell::OnceCell;
 use std::env;
@@ -83,7 +83,12 @@ impl FdBackedPath {
         if flags.contains(FdBackedPathFlags::SYMLINKS_NO_FOLLOW) {
             oflags |= nix::fcntl::OFlag::O_NOFOLLOW;
         };
-        let fd = nix::fcntl::open(path, oflags, nix::sys::stat::Mode::empty())?;
+        let fd =
+            nix::fcntl::open(path, oflags, nix::sys::stat::Mode::empty()).inspect_err(|e| {
+                let _ = path.with_nix_path(|cstr| {
+                    debug!("Failed to open {} due to {e:?}", cstr.to_string_lossy())
+                });
+            })?;
         // SAFETY: We just obtained the fd from nix::fcntl::openat
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         Ok(Self {
@@ -167,7 +172,7 @@ impl RuleSet {
     pub fn allows_path(&self, path: &FdBackedPath, perms: Permissions) -> bool {
         for rule in &self.rules {
             if rule.allows_path(path, perms) {
-                debug!(
+                trace!(
                     "Path {:?} allowed by rule {:?}",
                     std::fs::read_link(path.path()).ok(),
                     rule
@@ -325,7 +330,7 @@ impl Rule {
     pub fn allows_path(&self, path: &FdBackedPath, perms: Permissions) -> bool {
         match self {
             Rule::Allow(rule_perms, rule_path) => {
-                debug!(
+                trace!(
                     "Checking rule {:?} against path {:?}",
                     self,
                     std::fs::read_link(path.path())

@@ -48,24 +48,12 @@ fn main() -> Result<()> {
         .filter_level(args.verbosity.log_level_filter())
         .init();
 
-    info!("Allowed paths: {:?}", args.allow);
-    if args.rule_file.is_some() {
-        info!("Rule files: {:?}", args.rule_file);
-    }
-    info!("Command: {:?}", args.command);
-    debug!("Parsed arguments: {:?}", args);
-
     let resolver = SystemResolver;
     let mut ruleset = RuleSet::default();
 
     if let Some(rule_path) = args.rule_file {
         let parsed_rules = load_rule_file(&rule_path, &resolver)
             .with_context(|| format!("Failed to load rule file {}", rule_path.display()))?;
-        info!(
-            "Loaded {} rules from {}",
-            parsed_rules.rules.len(),
-            rule_path.display()
-        );
         ruleset.rules.extend(parsed_rules.rules);
     }
 
@@ -73,7 +61,7 @@ fn main() -> Result<()> {
         let rules_vec = Rule::allow_from_path(allowed_path.perms, &allowed_path.path, &resolver)?;
         ruleset.rules.extend(rules_vec);
     }
-    info!("Ruleset: {:?}", ruleset);
+    debug!("Ruleset: {:?}", ruleset);
 
     if let Some(output_path) = &args.output_rule_file {
         if let Err(e) = save_rule_file(output_path, &ruleset) {

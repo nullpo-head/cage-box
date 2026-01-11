@@ -18,7 +18,7 @@ use bytemuck::NoUninit;
 use libc::{c_int, c_long};
 use libseccomp::{ScmpNotifReq, ScmpNotifResp, error::SeccompErrno};
 use libseccomp::{ScmpNotifRespFlags, notify_id_valid};
-use log::{debug, error, warn};
+use log::{debug, error, trace, warn};
 use nix::errno::Errno;
 use nix::fcntl::AtFlags;
 use nix::sys::stat::{FchmodatFlags, Mode, fstat};
@@ -127,7 +127,7 @@ fn start_monitoring_inner<U: UidGidRAII>(notif_fd: OwnedFd, policy: impl Policy)
             req,
             notif_fd: notif_fd.as_fd(),
         };
-        debug!("Received seccomp notification: {:?}", req);
+        trace!("Received seccomp notification: {:?}", req);
 
         let syscall_result = handle_path_syscall::<_, U>(&req, &policy);
 
@@ -280,7 +280,10 @@ fn resolve_path_at_with_flags(
         return Err(SyscallError::Errno(Errno::EOPNOTSUPP));
     }
 
-    let (path, fd_backed_path_flag) = construct_pathbuf(pid, dirfd, pathname_ptr, flags)?;
+    let (path, fd_backed_path_flag) =
+        construct_pathbuf(pid, dirfd, pathname_ptr, flags).inspect_err(|e| {
+            debug!("Failed to construct a path due to {e:?}");
+        })?;
     Ok(FdBackedPath::open(&path, fd_backed_path_flag)?)
 }
 
@@ -1278,7 +1281,7 @@ fn open_existing_path<C: SeccompContext, Ugid: UidGidRAII>(
 ) -> Result<OwnedFd, SyscallError> {
     let path = resolve_path_at_with_flags(req.pid(), dirfd, pathname_ptr, resolution_flag as u64);
 
-    let path = path.with_context(|| "Failed to resolve path")?;
+    let path = path.with_context(|| format!("Failed to resolve path"))?;
 
     let required_permission = if oflags.intersects(
         nix::fcntl::OFlag::O_RDWR | nix::fcntl::OFlag::O_WRONLY | nix::fcntl::OFlag::O_TRUNC,
