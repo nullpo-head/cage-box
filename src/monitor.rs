@@ -69,6 +69,8 @@ static EXTRA_SYSCALLS_TO_MONITOR: &[i32] = &[
     libc::SYS_unlink as i32,
     libc::SYS_unlinkat as i32,
     libc::SYS_link as i32,
+    libc::SYS_symlink as i32,
+    libc::SYS_symlinkat as i32,
     libc::SYS_open as i32,
     libc::SYS_openat as i32,
     libc::SYS_openat2 as i32,
@@ -1155,6 +1157,17 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
                 )
             })
         }
+        libc::SYS_symlink => {
+            let target_ptr = req.arg(0);
+            let linkpath_ptr = req.arg(1);
+            handle_symlink::<_, Ugid>(req, policy, target_ptr, libc::AT_FDCWD as u64, linkpath_ptr)
+        }
+        libc::SYS_symlinkat => {
+            let target_ptr = req.arg(0);
+            let dirfd = req.arg(1);
+            let linkpath_ptr = req.arg(2);
+            handle_symlink::<_, Ugid>(req, policy, target_ptr, dirfd, linkpath_ptr)
+        }
         // This syscall is implemented but not monitored yet, since we monitor
         // this only in the interactive mode
         libc::SYS_open => {
@@ -1192,6 +1205,39 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             return Err(SyscallError::Errno(Errno::EPERM));
         }
     }
+}
+
+fn handle_symlink<C: SeccompContext, Ugid: UidGidRAII>(
+    req: C,
+    policy: &impl Policy,
+    target_ptr: u64,
+    dirfd: u64,
+    pathname_ptr: u64,
+) -> SysResult<NotifiedSyscallResult> {
+    if target_ptr == 0 {
+        return Err(SyscallError::Errno(Errno::EFAULT));
+    }
+    let target_bytes = copy_process_string(req.pid(), target_ptr)?;
+    let target = CString::new(target_bytes).map_err(|_| SyscallError::Errno(Errno::EINVAL))?;
+
+    let (new_parent, name) = resolve_parent_at(req.pid(), dirfd, pathname_ptr)
+        .with_context(|| "Failed to resolve parent path for symlink/symlinkat")?;
+
+    if !policy.allows_path(&new_parent, Permissions::WRITE) {
+        return Err(SyscallError::Errno(Errno::EPERM));
+    }
+
+    let _ugid_guard = Ugid::set_eid_of(req.pid())?;
+    req.validate()?;
+
+    syscall_wrap(unsafe {
+        libc::syscall(
+            libc::SYS_symlinkat,
+            target.as_ptr(),
+            new_parent.fd().as_raw_fd(),
+            name.as_ptr(),
+        )
+    })
 }
 
 fn handle_open<C: SeccompContext, Ugid: UidGidRAII>(
@@ -4520,5 +4566,161 @@ mod tests {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn symlink_allowed_path_creates_link() {
+        let dir = tempdir().unwrap();
+        let link_path = dir.path().join("mylink");
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let link_path_cstr = CString::new(link_path.as_os_str().as_bytes()).unwrap();
+        let target = CString::new("target").unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_symlink as i32);
+        req.push_arg(target.as_ptr())
+            .push_arg(link_path_cstr.as_ptr());
+
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+        assert!(link_path.is_symlink());
+        assert_eq!(
+            fs::read_link(&link_path).unwrap().to_str().unwrap(),
+            "target"
+        );
+    }
+
+    #[test]
+    fn symlink_denied_path_returns_eperm() {
+        let dir = tempdir().unwrap();
+        let link_path = dir.path().join("mylink");
+        let link_path_cstr = CString::new(link_path.as_os_str().as_bytes()).unwrap();
+        let target = CString::new("target").unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_symlink as i32);
+        req.push_arg(target.as_ptr())
+            .push_arg(link_path_cstr.as_ptr());
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &RuleSet::default()) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+        assert!(!link_path.exists());
+    }
+
+    #[test]
+    fn symlink_invalid_notification_returns_eperm() {
+        let dir = tempdir().unwrap();
+        let link_path = dir.path().join("mylink");
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let link_path_cstr = CString::new(link_path.as_os_str().as_bytes()).unwrap();
+        let target = CString::new("target").unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_symlink as i32);
+        req.push_arg(target.as_ptr())
+            .push_arg(link_path_cstr.as_ptr())
+            .deny_validation();
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn symlink_allowed_path_ugid_set() {
+        let dir = tempdir().unwrap();
+        let link_path = dir.path().join("mylink");
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let link_path_cstr = CString::new(link_path.as_os_str().as_bytes()).unwrap();
+        let target = CString::new("target").unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_symlink as i32);
+        req.push_arg(target.as_ptr())
+            .push_arg(link_path_cstr.as_ptr());
+
+        expect_eid_guard(&req, &ruleset);
+    }
+
+    #[test]
+    fn symlinkat_allowed_path_creates_link() {
+        let dir = tempdir().unwrap();
+        let link_path = dir.path().join("mylink");
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let rel_cstr = CString::new("mylink").unwrap();
+        let target = CString::new("target").unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_symlinkat as i32);
+        req.push_arg(target.as_ptr())
+            .push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr());
+
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+        assert!(link_path.is_symlink());
+        assert_eq!(
+            fs::read_link(&link_path).unwrap().to_str().unwrap(),
+            "target"
+        );
+    }
+
+    #[test]
+    fn symlinkat_denied_path_returns_eperm() {
+        let dir = tempdir().unwrap();
+        let link_path = dir.path().join("mylink");
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let rel_cstr = CString::new("mylink").unwrap();
+        let target = CString::new("target").unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_symlinkat as i32);
+        req.push_arg(target.as_ptr())
+            .push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr());
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &RuleSet::default()) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+        assert!(!link_path.exists());
+    }
+
+    #[test]
+    fn symlinkat_allowed_path_ugid_set() {
+        let dir = tempdir().unwrap();
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let rel_cstr = CString::new("mylink").unwrap();
+        let target = CString::new("target").unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_symlinkat as i32);
+        req.push_arg(target.as_ptr())
+            .push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr());
+
+        expect_eid_guard(&req, &ruleset);
+    }
+
+    #[test]
+    fn symlink_target_does_not_need_access() {
+        let dir = tempdir().unwrap();
+        let link_path = dir.path().join("mylink");
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let link_path_cstr = CString::new(link_path.as_os_str().as_bytes()).unwrap();
+
+        // This target path is NOT in the ruleset
+        let target_str = "/non-existent/denied/path";
+        let target = CString::new(target_str).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_symlink as i32);
+        req.push_arg(target.as_ptr())
+            .push_arg(link_path_cstr.as_ptr());
+
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+        assert!(link_path.is_symlink());
+        assert_eq!(
+            fs::read_link(&link_path).unwrap().to_str().unwrap(),
+            target_str
+        );
     }
 }
