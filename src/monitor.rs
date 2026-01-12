@@ -62,8 +62,8 @@ static DEFAULT_SYSCALLS_TO_MONITOR: &[i32] = &[
     libc::SYS_utimensat as i32,
 ];
 
-/// Extra syscalls that Lnadlock covers but Cage Box monitor in the interactive
-/// mode to detect file path access.  An opt-in CLI parameter also enables
+/// Extra syscalls that Lnadlock covers but Cage Box monitors in the interactive
+/// mode to detect file path access. An opt-in CLI parameter also enables
 /// monitoring of these syscalls.
 static EXTRA_SYSCALLS_TO_MONITOR: &[i32] = &[
     libc::SYS_unlink as i32,
@@ -80,6 +80,8 @@ static EXTRA_SYSCALLS_TO_MONITOR: &[i32] = &[
     libc::SYS_rmdir as i32,
     libc::SYS_mknod as i32,
     libc::SYS_mknodat as i32,
+    libc::SYS_rename as i32,
+    libc::SYS_renameat as i32,
 ];
 
 /// Maximum extended attribute size from /usr/include/linux/limits.h
@@ -299,29 +301,54 @@ fn resolve_path_at_with_flags(
 ///
 /// FIXME: /proc/self is not handled correctly for now. It's solved for the
 /// monitor process instead of the targert process
+fn resolve_parent_at_for_create(
+    pid: u32,
+    dirfd: u64,
+    pathname_ptr: u64,
+) -> SysResult<(FdBackedPath, CString)> {
+    resolve_parent_at_inner(pid, dirfd, pathname_ptr, true)
+}
+
+/// Opens a parent directory of the requested path for creating a new path there.
+/// Returns a pair of the FdBackedPath of the parent directory and CString of the basename.
+///
+/// FIXME: /proc/self is not handled correctly for now. It's solved for the
+/// monitor process instead of the targert process
 fn resolve_parent_at(
     pid: u32,
     dirfd: u64,
     pathname_ptr: u64,
 ) -> SysResult<(FdBackedPath, CString)> {
+    resolve_parent_at_inner(pid, dirfd, pathname_ptr, false)
+}
+
+fn resolve_parent_at_inner(
+    pid: u32,
+    dirfd: u64,
+    pathname_ptr: u64,
+    fail_if_exists: bool,
+) -> SysResult<(FdBackedPath, CString)> {
     let (pathbuf, _) = construct_pathbuf(pid, dirfd, pathname_ptr, 0)?;
-    if pathbuf.exists() {
+    if fail_if_exists && pathbuf.exists() {
         return Err(SyscallError::Errno(Errno::EEXIST));
     }
     let basename = pathbuf
         .file_name()
         .ok_or(SyscallError::Errno(Errno::EEXIST))
-        .with_context(|| format!("basename is empty"))?;
+        .with_context(|| "basename is empty")?;
 
     let parent = pathbuf.parent().unwrap_or(Path::new("/"));
     let fd_backed_path = FdBackedPath::open(parent, FdBackedPathFlags::NONE)
-        .with_context(|| format!("Failed to open the parent as FdBackedPath"))?;
+        .with_context(|| "Failed to open the parent as FdBackedPath")?;
 
-    Ok((
-        fd_backed_path,
-        CString::new(basename.as_bytes())
-            .with_context(|| format!("Failed to convert the basename to a CString"))?,
-    ))
+    let mut basename_bytes = basename.as_bytes().to_vec();
+    if pathbuf.as_os_str().as_bytes().ends_with(b"/") {
+        basename_bytes.push(b'/');
+    }
+    let basename_cstring =
+        CString::new(basename_bytes).map_err(|_| SyscallError::Errno(Errno::EINVAL))?;
+
+    Ok((fd_backed_path, basename_cstring))
 }
 
 /// Helper to construct a path that the target process refers to. The result path
@@ -534,9 +561,28 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             let dev = req.arg(3) as libc::dev_t;
             handle_mknod::<_, Ugid>(req, policy, dirfd, pathname_ptr, mode, dev)
         }
+        libc::SYS_rename => {
+            let oldpath = req.arg(0);
+            let newpath = req.arg(1);
+            handle_rename::<_, Ugid>(
+                req,
+                policy,
+                libc::AT_FDCWD as u64,
+                oldpath,
+                libc::AT_FDCWD as u64,
+                newpath,
+            )
+        }
+        libc::SYS_renameat => {
+            let olddirfd = req.arg(0);
+            let oldpath = req.arg(1);
+            let newdirfd = req.arg(2);
+            let newpath = req.arg(3);
+            handle_rename::<_, Ugid>(req, policy, olddirfd, oldpath, newdirfd, newpath)
+        }
         libc::SYS_mkdir => {
             let (new_parent, name) =
-                resolve_parent_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))
+                resolve_parent_at_for_create(req.pid(), libc::AT_FDCWD as u64, req.arg(0))
                     .with_context(|| "Failed to resolve parent path for mkdir")?;
 
             if !policy.allows_path(&new_parent, Permissions::WRITE) {
@@ -556,8 +602,9 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             })
         }
         libc::SYS_mkdirat => {
-            let (new_parent, name) = resolve_parent_at(req.pid(), req.arg(0), req.arg(1))
-                .with_context(|| "Failed to resolve parent path for mkdirat")?;
+            let (new_parent, name) =
+                resolve_parent_at_for_create(req.pid(), req.arg(0), req.arg(1))
+                    .with_context(|| "Failed to resolve parent path for mkdirat")?;
 
             if !policy.allows_path(&new_parent, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
@@ -1234,7 +1281,7 @@ fn handle_link<C: SeccompContext, Ugid: UidGidRAII>(
     let old_path =
         resolve_path_at_with_flags(req.pid(), olddirfd, oldpath_ptr, resolve_flags as u64)?;
 
-    let (new_parent, name) = resolve_parent_at(req.pid(), newdirfd, newpath_ptr)?;
+    let (new_parent, name) = resolve_parent_at_for_create(req.pid(), newdirfd, newpath_ptr)?;
 
     if !policy.allows_path(&old_path, Permissions::READ) {
         return Err(SyscallError::Errno(Errno::EPERM));
@@ -1274,7 +1321,7 @@ fn handle_symlink<C: SeccompContext, Ugid: UidGidRAII>(
     let target_bytes = copy_process_string(req.pid(), target_ptr)?;
     let target = CString::new(target_bytes).map_err(|_| SyscallError::Errno(Errno::EINVAL))?;
 
-    let (new_parent, name) = resolve_parent_at(req.pid(), dirfd, pathname_ptr)
+    let (new_parent, name) = resolve_parent_at_for_create(req.pid(), dirfd, pathname_ptr)
         .with_context(|| "Failed to resolve parent path for symlink/symlinkat")?;
 
     if !policy.allows_path(&new_parent, Permissions::WRITE) {
@@ -1302,7 +1349,7 @@ fn handle_mknod<C: SeccompContext, Ugid: UidGidRAII>(
     mode: libc::mode_t,
     dev: libc::dev_t,
 ) -> SysResult<NotifiedSyscallResult> {
-    let (new_parent, name) = resolve_parent_at(req.pid(), dirfd, pathname_ptr)
+    let (new_parent, name) = resolve_parent_at_for_create(req.pid(), dirfd, pathname_ptr)
         .with_context(|| "Failed to resolve parent path for mknod/mknodat")?;
 
     if !policy.allows_path(&new_parent, Permissions::WRITE) {
@@ -1446,7 +1493,7 @@ fn create_path<C: SeccompContext, Ugid: UidGidRAII>(
     oflags: nix::fcntl::OFlag,
     mode: nix::sys::stat::Mode,
 ) -> Result<OwnedFd, SyscallError> {
-    let (new_parent, name) = resolve_parent_at(req.pid(), dirfd, pathname_ptr)
+    let (new_parent, name) = resolve_parent_at_for_create(req.pid(), dirfd, pathname_ptr)
         .with_context(|| "Failed to resolve parent path for creating a file")?;
 
     if !policy.allows_path(&new_parent, Permissions::WRITE) {
@@ -1468,6 +1515,50 @@ fn create_path<C: SeccompContext, Ugid: UidGidRAII>(
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
 
     Ok(fd)
+}
+
+fn handle_rename<C: SeccompContext, Ugid: UidGidRAII>(
+    req: C,
+    policy: &impl Policy,
+    olddirfd: u64,
+    oldpath_ptr: u64,
+    newdirfd: u64,
+    newpath_ptr: u64,
+) -> SysResult<NotifiedSyscallResult> {
+    let old_target = resolve_path_at_with_flags(
+        req.pid(),
+        olddirfd,
+        oldpath_ptr,
+        libc::AT_SYMLINK_NOFOLLOW as u64,
+    )?;
+
+    let (old_parent, old_name) = old_target.parent()?;
+    if !policy.allows_path(&old_parent, Permissions::WRITE) {
+        return Err(SyscallError::Errno(Errno::EPERM));
+    }
+
+    let (new_parent, new_basename_cstring) = resolve_parent_at(req.pid(), newdirfd, newpath_ptr)?;
+
+    if !policy.allows_path(&new_parent, Permissions::WRITE) {
+        return Err(SyscallError::Errno(Errno::EPERM));
+    }
+
+    if !policy.left_allows_right_permissions(&old_target, &new_parent) {
+        return Err(SyscallError::Errno(Errno::EXDEV));
+    }
+
+    let _ugid_guard = Ugid::set_eid_of(req.pid())?;
+    req.validate()?;
+
+    syscall_wrap(unsafe {
+        libc::syscall(
+            libc::SYS_renameat,
+            old_parent.fd().as_raw_fd(),
+            old_name.as_ptr(),
+            new_parent.fd().as_raw_fd(),
+            new_basename_cstring.as_ptr(),
+        )
+    })
 }
 
 /// Helper to convert a syscall return value to Result
@@ -1722,6 +1813,156 @@ mod tests {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn rename_allowed() {
+        let dir = tempdir().unwrap();
+        let old_path = dir.path().join("old");
+        File::create(&old_path).unwrap();
+        let new_path = dir.path().join("new");
+
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let old_cstr = CString::new(old_path.as_os_str().as_bytes()).unwrap();
+        let new_cstr = CString::new(new_path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_rename as i32);
+        req.push_arg(old_cstr.as_ptr()).push_arg(new_cstr.as_ptr());
+
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+
+        assert!(!old_path.exists());
+        assert!(new_path.exists());
+    }
+
+    #[test]
+    fn rename_to_dir_slash_fails_on_file() {
+        // rename("file", "dir/") should fail if source is file
+        let dir = tempdir().unwrap();
+        let old_path = dir.path().join("old_file");
+        File::create(&old_path).unwrap();
+        // Construct "new_dir/"
+        let new_path_str = dir.path().join("new_dir/").to_string_lossy().to_string();
+
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let old_cstr = CString::new(old_path.as_os_str().as_bytes()).unwrap();
+        let new_cstr = CString::new(new_path_str.as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_rename as i32);
+        req.push_arg(old_cstr.as_ptr()).push_arg(new_cstr.as_ptr());
+
+        // Expect ENOTDIR because we are renaming a file to a path ending in /
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::ENOTDIR),
+            other => panic!("expected ENOTDIR, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn rename_dir_to_dir_slash_succeeds() {
+        // rename("dir", "new_dir/") should succeed
+        let dir = tempdir().unwrap();
+        let old_path = dir.path().join("old_dir");
+        fs::create_dir(&old_path).unwrap();
+        let new_path = dir.path().join("new_dir");
+        let new_path_slash = dir.path().join("new_dir/").to_string_lossy().to_string();
+
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let old_cstr = CString::new(old_path.as_os_str().as_bytes()).unwrap();
+        let new_cstr = CString::new(new_path_slash.as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_rename as i32);
+        req.push_arg(old_cstr.as_ptr()).push_arg(new_cstr.as_ptr());
+
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+
+        assert!(!old_path.exists());
+        assert!(new_path.exists());
+        assert!(new_path.is_dir());
+    }
+
+    #[test]
+    fn rename_ugid_set() {
+        let dir = tempdir().unwrap();
+        let old_path = dir.path().join("old2");
+        File::create(&old_path).unwrap();
+        let new_path = dir.path().join("new2");
+
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let old_cstr = CString::new(old_path.as_os_str().as_bytes()).unwrap();
+        let new_cstr = CString::new(new_path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_rename as i32);
+        req.push_arg(old_cstr.as_ptr()).push_arg(new_cstr.as_ptr());
+
+        expect_eid_guard(&req, &ruleset);
+    }
+
+    #[test]
+    fn rename_denied_by_rule() {
+        let dir = tempdir().unwrap();
+        let old_path = dir.path().join("old3");
+        File::create(&old_path).unwrap();
+        let new_path = dir.path().join("new3");
+
+        let ruleset = RuleSet::default();
+        let old_cstr = CString::new(old_path.as_os_str().as_bytes()).unwrap();
+        let new_cstr = CString::new(new_path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_rename as i32);
+        req.push_arg(old_cstr.as_ptr()).push_arg(new_cstr.as_ptr());
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn rename_invalid_notification() {
+        let dir = tempdir().unwrap();
+        let old_path = dir.path().join("old4");
+        File::create(&old_path).unwrap();
+        let new_path = dir.path().join("new4");
+
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let old_cstr = CString::new(old_path.as_os_str().as_bytes()).unwrap();
+        let new_cstr = CString::new(new_path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_rename as i32);
+        req.push_arg(old_cstr.as_ptr())
+            .push_arg(new_cstr.as_ptr())
+            .deny_validation();
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn renameat_allowed() {
+        let dir = tempdir().unwrap();
+        let old_path = dir.path().join("old_at");
+        File::create(&old_path).unwrap();
+        let new_path = dir.path().join("new_at");
+
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let old_cstr = CString::new("old_at").unwrap();
+        let new_cstr = CString::new("new_at").unwrap();
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_renameat as i32);
+        req.push_arg(dirfd)
+            .push_arg(old_cstr.as_ptr())
+            .push_arg(dirfd)
+            .push_arg(new_cstr.as_ptr());
+
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+
+        assert!(!old_path.exists());
+        assert!(new_path.exists());
     }
 
     #[test]
