@@ -69,6 +69,7 @@ static EXTRA_SYSCALLS_TO_MONITOR: &[i32] = &[
     libc::SYS_unlink as i32,
     libc::SYS_unlinkat as i32,
     libc::SYS_link as i32,
+    libc::SYS_linkat as i32,
     libc::SYS_symlink as i32,
     libc::SYS_symlinkat as i32,
     libc::SYS_open as i32,
@@ -1124,38 +1125,25 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             })
         }
         libc::SYS_link => {
-            let old_path = resolve_path_at_with_flags(
-                req.pid(),
+            let oldpath = req.arg(0);
+            let newpath = req.arg(1);
+            handle_link::<_, Ugid>(
+                req,
+                policy,
                 libc::AT_FDCWD as u64,
-                req.arg(0),
-                libc::AT_SYMLINK_NOFOLLOW as u64, // link does not follow symlink
-            )?;
-            let (new_parent, name) =
-                resolve_parent_at(req.pid(), libc::AT_FDCWD as u64, req.arg(1))?;
-
-            if !policy.allows_path(&old_path, Permissions::READ) {
-                return Err(SyscallError::Errno(Errno::EPERM));
-            }
-            if !policy.allows_path(&new_parent, Permissions::WRITE) {
-                return Err(SyscallError::Errno(Errno::EPERM));
-            }
-            if !policy.left_allows_right_permissions(&old_path, &new_parent) {
-                return Err(SyscallError::Errno(Errno::EXDEV));
-            }
-
-            let _ugid_guard = Ugid::set_eid_of(req.pid())?;
-            req.validate()?;
-
-            syscall_wrap(unsafe {
-                libc::syscall(
-                    libc::SYS_linkat,
-                    libc::AT_FDCWD,
-                    old_path.cpath().as_ptr(),
-                    new_parent.fd(),
-                    name.as_ptr(),
-                    libc::AT_SYMLINK_FOLLOW,
-                )
-            })
+                oldpath,
+                libc::AT_FDCWD as u64,
+                newpath,
+                0,
+            )
+        }
+        libc::SYS_linkat => {
+            let olddirfd = req.arg(0);
+            let oldpath = req.arg(1);
+            let newdirfd = req.arg(2);
+            let newpath = req.arg(3);
+            let flags = req.arg(4) as c_int;
+            handle_link::<_, Ugid>(req, policy, olddirfd, oldpath, newdirfd, newpath, flags)
         }
         libc::SYS_symlink => {
             let target_ptr = req.arg(0);
@@ -1205,6 +1193,57 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             return Err(SyscallError::Errno(Errno::EPERM));
         }
     }
+}
+
+fn handle_link<C: SeccompContext, Ugid: UidGidRAII>(
+    req: C,
+    policy: &impl Policy,
+    olddirfd: u64,
+    oldpath_ptr: u64,
+    newdirfd: u64,
+    newpath_ptr: u64,
+    flags: i32,
+) -> SysResult<NotifiedSyscallResult> {
+    const ALLOWED_FLAGS: i32 = libc::AT_EMPTY_PATH | libc::AT_SYMLINK_FOLLOW;
+
+    if (flags & !ALLOWED_FLAGS) != 0 {
+        return Err(SyscallError::Errno(Errno::EINVAL));
+    }
+
+    let resolve_flags = if (flags & libc::AT_SYMLINK_FOLLOW) == 0 {
+        libc::AT_SYMLINK_NOFOLLOW
+    } else {
+        0
+    } | (flags & libc::AT_EMPTY_PATH);
+
+    let old_path =
+        resolve_path_at_with_flags(req.pid(), olddirfd, oldpath_ptr, resolve_flags as u64)?;
+
+    let (new_parent, name) = resolve_parent_at(req.pid(), newdirfd, newpath_ptr)?;
+
+    if !policy.allows_path(&old_path, Permissions::READ) {
+        return Err(SyscallError::Errno(Errno::EPERM));
+    }
+    if !policy.allows_path(&new_parent, Permissions::WRITE) {
+        return Err(SyscallError::Errno(Errno::EPERM));
+    }
+    if !policy.left_allows_right_permissions(&old_path, &new_parent) {
+        return Err(SyscallError::Errno(Errno::EXDEV));
+    }
+
+    let _ugid_guard = Ugid::set_eid_of(req.pid())?;
+    req.validate()?;
+
+    syscall_wrap(unsafe {
+        libc::syscall(
+            libc::SYS_linkat,
+            libc::AT_FDCWD,
+            old_path.cpath().as_ptr(),
+            new_parent.fd().as_raw_fd(),
+            name.as_ptr(),
+            libc::AT_SYMLINK_FOLLOW,
+        )
+    })
 }
 
 fn handle_symlink<C: SeccompContext, Ugid: UidGidRAII>(
@@ -4566,6 +4605,188 @@ mod tests {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn linkat_allowed_path_creates_hardlink() {
+        let dir = tempdir().unwrap();
+        let src_path = dir.path().join("src");
+        let dst_path = dir.path().join("dst");
+        fs::write(&src_path, b"linkat").unwrap();
+
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::READ | Permissions::WRITE);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let src_cstr = CString::new("src").unwrap();
+        let dst_cstr = CString::new("dst").unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_linkat as i32);
+        req.push_arg(dirfd)
+            .push_arg(src_cstr.as_ptr())
+            .push_arg(dirfd)
+            .push_arg(dst_cstr.as_ptr())
+            .push_arg(0);
+
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+        assert!(dst_path.exists());
+        assert_eq!(fs::read(&dst_path).unwrap(), b"linkat");
+    }
+
+    #[test]
+    fn linkat_invalid_flags_returns_einval() {
+        let dir = tempdir().unwrap();
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::READ | Permissions::WRITE);
+        let src_cstr = CString::new("src").unwrap();
+        let dst_cstr = CString::new("dst").unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_linkat as i32);
+        req.push_arg(libc::AT_FDCWD)
+            .push_arg(src_cstr.as_ptr())
+            .push_arg(libc::AT_FDCWD)
+            .push_arg(dst_cstr.as_ptr())
+            .push_arg(libc::AT_REMOVEDIR); // Invalid flag for linkat
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EINVAL),
+            other => panic!("expected EINVAL, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn linkat_denied_returns_eperm() {
+        let dir = tempdir().unwrap();
+        let src_path = dir.path().join("src");
+        let dst_path = dir.path().join("dst");
+        fs::write(&src_path, b"linkat").unwrap();
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let src_cstr = CString::new("src").unwrap();
+        let dst_cstr = CString::new("dst").unwrap();
+
+        // No rules
+        let ruleset = RuleSet::default();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_linkat as i32);
+        req.push_arg(dirfd)
+            .push_arg(src_cstr.as_ptr())
+            .push_arg(dirfd)
+            .push_arg(dst_cstr.as_ptr())
+            .push_arg(0);
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+        assert!(!dst_path.exists());
+    }
+
+    #[test]
+    fn linkat_ugid_set() {
+        let dir = tempdir().unwrap();
+        let src_path = dir.path().join("src");
+        fs::write(&src_path, b"linkat").unwrap();
+
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::READ | Permissions::WRITE);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let src_cstr = CString::new("src").unwrap();
+        let dst_cstr = CString::new("dst").unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_linkat as i32);
+        req.push_arg(dirfd)
+            .push_arg(src_cstr.as_ptr())
+            .push_arg(dirfd)
+            .push_arg(dst_cstr.as_ptr())
+            .push_arg(0);
+
+        expect_eid_guard(&req, &ruleset);
+    }
+
+    #[test]
+    fn linkat_empty_path_creates_hardlink() {
+        let dir = tempdir().unwrap();
+        let src_path = dir.path().join("src");
+        let dst_path = dir.path().join("dst");
+        fs::write(&src_path, b"linkat").unwrap();
+
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::READ | Permissions::WRITE);
+        let src_file = File::open(&src_path).unwrap();
+        let src_fd = src_file.as_raw_fd();
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let empty_cstr = CString::new("").unwrap();
+        let dst_cstr = CString::new("dst").unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_linkat as i32);
+        req.push_arg(src_fd)
+            .push_arg(empty_cstr.as_ptr())
+            .push_arg(dirfd)
+            .push_arg(dst_cstr.as_ptr())
+            .push_arg(libc::AT_EMPTY_PATH);
+
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+        assert!(dst_path.exists());
+        assert_eq!(fs::read(&dst_path).unwrap(), b"linkat");
+    }
+
+    #[test]
+    fn linkat_symlink_nofollow_links_symlink() {
+        let dir = tempdir().unwrap();
+        let target_path = dir.path().join("target");
+        fs::write(&target_path, b"target").unwrap();
+        let link_path = dir.path().join("link");
+        symlink("target", &link_path).unwrap();
+        let dst_path = dir.path().join("dst");
+
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::READ | Permissions::WRITE);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let link_cstr = CString::new("link").unwrap();
+        let dst_cstr = CString::new("dst").unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_linkat as i32);
+        req.push_arg(dirfd)
+            .push_arg(link_cstr.as_ptr())
+            .push_arg(dirfd)
+            .push_arg(dst_cstr.as_ptr())
+            .push_arg(0); // Default behavior (NOFOLLOW for linkat)
+
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+
+        let dst_meta = fs::symlink_metadata(&dst_path).unwrap();
+        assert!(dst_meta.file_type().is_symlink());
+        let link_meta = fs::symlink_metadata(&link_path).unwrap();
+        assert_eq!(dst_meta.ino(), link_meta.ino());
+    }
+
+    #[test]
+    fn linkat_symlink_follow_links_target() {
+        let dir = tempdir().unwrap();
+        let target_path = dir.path().join("target");
+        fs::write(&target_path, b"target").unwrap();
+        let link_path = dir.path().join("link");
+        symlink("target", &link_path).unwrap();
+        let dst_path = dir.path().join("dst");
+
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::READ | Permissions::WRITE);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let link_cstr = CString::new("link").unwrap();
+        let dst_cstr = CString::new("dst").unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_linkat as i32);
+        req.push_arg(dirfd)
+            .push_arg(link_cstr.as_ptr())
+            .push_arg(dirfd)
+            .push_arg(dst_cstr.as_ptr())
+            .push_arg(libc::AT_SYMLINK_FOLLOW);
+
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+
+        let dst_meta = fs::symlink_metadata(&dst_path).unwrap();
+        assert!(dst_meta.file_type().is_file());
+        let target_meta = fs::metadata(&target_path).unwrap();
+        assert_eq!(dst_meta.ino(), target_meta.ino());
     }
 
     #[test]
