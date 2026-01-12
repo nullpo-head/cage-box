@@ -78,6 +78,8 @@ static EXTRA_SYSCALLS_TO_MONITOR: &[i32] = &[
     libc::SYS_mkdir as i32,
     libc::SYS_mkdirat as i32,
     libc::SYS_rmdir as i32,
+    libc::SYS_mknod as i32,
+    libc::SYS_mknodat as i32,
 ];
 
 /// Maximum extended attribute size from /usr/include/linux/limits.h
@@ -519,6 +521,19 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
         libseccomp::ScmpSyscall::from_raw_syscall(req.nr() as i32).get_name()
     );
     match req.nr() as i64 {
+        libc::SYS_mknod => {
+            let pathname_ptr = req.arg(0);
+            let mode = req.arg(1) as libc::mode_t;
+            let dev = req.arg(2) as libc::dev_t;
+            handle_mknod::<_, Ugid>(req, policy, libc::AT_FDCWD as u64, pathname_ptr, mode, dev)
+        }
+        libc::SYS_mknodat => {
+            let dirfd = req.arg(0);
+            let pathname_ptr = req.arg(1);
+            let mode = req.arg(2) as libc::mode_t;
+            let dev = req.arg(3) as libc::dev_t;
+            handle_mknod::<_, Ugid>(req, policy, dirfd, pathname_ptr, mode, dev)
+        }
         libc::SYS_mkdir => {
             let (new_parent, name) =
                 resolve_parent_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))
@@ -1279,6 +1294,35 @@ fn handle_symlink<C: SeccompContext, Ugid: UidGidRAII>(
     })
 }
 
+fn handle_mknod<C: SeccompContext, Ugid: UidGidRAII>(
+    req: C,
+    policy: &impl Policy,
+    dirfd: u64,
+    pathname_ptr: u64,
+    mode: libc::mode_t,
+    dev: libc::dev_t,
+) -> SysResult<NotifiedSyscallResult> {
+    let (new_parent, name) = resolve_parent_at(req.pid(), dirfd, pathname_ptr)
+        .with_context(|| "Failed to resolve parent path for mknod/mknodat")?;
+
+    if !policy.allows_path(&new_parent, Permissions::WRITE) {
+        return Err(SyscallError::Errno(Errno::EPERM));
+    }
+
+    let _ugid_guard = Ugid::set_eid_of(req.pid())?;
+    req.validate()?;
+
+    syscall_wrap(unsafe {
+        libc::syscall(
+            libc::SYS_mknodat,
+            new_parent.fd().as_raw_fd(),
+            name.as_ptr(),
+            mode,
+            dev,
+        )
+    })
+}
+
 fn handle_open<C: SeccompContext, Ugid: UidGidRAII>(
     req: C,
     policy: &impl Policy,
@@ -1466,7 +1510,7 @@ mod tests {
     use std::mem::MaybeUninit;
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
     use std::path::Path;
     use tempfile::{NamedTempFile, tempdir};
 
@@ -4943,5 +4987,98 @@ mod tests {
             fs::read_link(&link_path).unwrap().to_str().unwrap(),
             target_str
         );
+    }
+
+    #[test]
+    fn mknod_allowed_path_creates_fifo() {
+        let dir = tempdir().unwrap();
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let fifo_path = dir.path().join("fifo");
+        let path_cstr = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_mknod as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg(libc::S_IFIFO | 0o644)
+            .push_arg(0u64);
+
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+        let metadata = fs::metadata(&fifo_path).unwrap();
+        assert_eq!(metadata.file_type().is_fifo(), true);
+    }
+
+    #[test]
+    fn mknod_denied_path_returns_eperm() {
+        let dir = tempdir().unwrap();
+        let fifo_path = dir.path().join("fifo");
+        let path_cstr = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_mknod as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg(libc::S_IFIFO | 0o644)
+            .push_arg(0u64);
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &RuleSet::default()) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
+        assert!(!fifo_path.exists());
+    }
+
+    #[test]
+    fn mknodat_allowed_path_creates_fifo() {
+        let dir = tempdir().unwrap();
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let rel_cstr = CString::new("fifo").unwrap();
+        let fifo_path = dir.path().join("fifo");
+
+        let mut req = FakeSeccompReq::new(libc::SYS_mknodat as i32);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(libc::S_IFIFO | 0o644)
+            .push_arg(0u64);
+
+        handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+        let metadata = fs::metadata(&fifo_path).unwrap();
+        assert_eq!(metadata.file_type().is_fifo(), true);
+    }
+
+    #[test]
+    fn mknodat_allowed_path_ugid_set() {
+        let dir = tempdir().unwrap();
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let rel_cstr = CString::new("fifo").unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_mknodat as i32);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(libc::S_IFIFO | 0o644)
+            .push_arg(0u64);
+
+        expect_eid_guard(&req, &ruleset);
+    }
+
+    #[test]
+    fn mknodat_invalid_notification_returns_eperm() {
+        let dir = tempdir().unwrap();
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let rel_cstr = CString::new("fifo").unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_mknodat as i32);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(libc::S_IFIFO | 0o644)
+            .push_arg(0u64)
+            .deny_validation();
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
+        }
     }
 }
