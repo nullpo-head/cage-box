@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  **/
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 use log::{debug, error};
 use nix::{
@@ -21,7 +21,7 @@ use nix::{
     unistd,
 };
 use std::{
-    ffi::CString,
+    os::unix::process::CommandExt,
     process::{Command, exit},
 };
 
@@ -99,16 +99,8 @@ fn main() -> Result<()> {
                 }
             };
             let exec_result: Result<_> = {
-                let path = CString::new(args.command)?;
-                let mut argv = args
-                    .args
-                    .into_iter()
-                    .map(|arg| CString::new(arg).with_context(|| "Failed to create a CString"))
-                    .collect::<Result<Vec<_>>>()?;
-                argv.insert(0, path.clone());
-                unistd::execv(path.as_ref(), &argv)
-                    .with_context(|| "Failed to execute a command")?;
-                Ok(())
+                let e = command.exec();
+                Err(anyhow!("Failed to execute the command: {:?}", e))
             };
             match exec_result {
                 Ok(()) => unreachable!(),
