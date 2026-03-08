@@ -13,7 +13,6 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  **/
-
 use crate::monitor::Policy;
 use crate::rule_language::FileRuleExporter;
 use crate::rules::{FdBackedPath, Permissions, Rule, RuleSet};
