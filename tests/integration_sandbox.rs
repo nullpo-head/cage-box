@@ -306,3 +306,270 @@ fn integration_seccomp_openat_cat() {
         assert_eq!(stdout, EXPECTED_CONTENT, "expected file contents");
     });
 }
+
+#[test]
+fn integration_seccomp_exec_allow_true() {
+    run_with_timeout(Duration::from_secs(3), || {
+        let out = Command::new(bin_path())
+            .args(&[
+                "--seccomp-all-syscalls",
+                "--allow-path",
+                "%system_bins@rx",
+                "--allow-path",
+                "%system_libs@r",
+                "--",
+                "/bin/true",
+            ])
+            .output()
+            .expect("failed to run cage-box");
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "expected seccomp exec allow to succeed, got stderr: {}",
+            stderr
+        );
+    });
+}
+
+#[test]
+fn integration_seccomp_exec_allow_shebang_script() {
+    run_with_timeout(Duration::from_secs(3), || {
+        let dir = tempdir().expect("create tempdir");
+        let script = dir.path().join("script.bash");
+        std::fs::write(&script, "#!/usr/bin/env bash\necho shebang-ok\n").expect("write script");
+        let mut perms = std::fs::metadata(&script)
+            .expect("metadata script")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).expect("chmod script");
+
+        let out = Command::new(bin_path())
+            .args(&[
+                "--seccomp-all-syscalls",
+                "--allow-path",
+                "%system_bins@rx",
+                "--allow-path",
+                "%system_libs@r",
+                "--allow-path",
+                script.to_str().unwrap(),
+                "--",
+                script.to_str().unwrap(),
+            ])
+            .output()
+            .expect("failed to run cage-box");
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "expected shebang exec allow to succeed, got stderr: {}",
+            stderr
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(stdout, "shebang-ok\n", "expected shebang script output");
+    });
+}
+
+#[test]
+fn integration_seccomp_shebang_preserves_original_script_path() {
+    run_with_timeout(Duration::from_secs(3), || {
+        let dir = tempdir().expect("create tempdir");
+        let script = dir.path().join("script.bash");
+        let sibling = dir.path().join("message.txt");
+        std::fs::write(&sibling, "path-sensitive-ok\n").expect("write sibling file");
+        std::fs::write(
+            &script,
+            "#!/usr/bin/env bash\ncat \"$(dirname \"$0\")/message.txt\"\n",
+        )
+        .expect("write script");
+        let mut perms = std::fs::metadata(&script)
+            .expect("metadata script")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).expect("chmod script");
+
+        let out = Command::new(bin_path())
+            .args(&[
+                "--seccomp-all-syscalls",
+                "--allow-path",
+                "%system_bins@rx",
+                "--allow-path",
+                "%system_libs@r",
+                "--allow-path",
+                script.to_str().unwrap(),
+                "--allow-path",
+                sibling.to_str().unwrap(),
+                "--",
+                script.to_str().unwrap(),
+            ])
+            .output()
+            .expect("failed to run cage-box");
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "expected path-sensitive shebang exec to succeed, got stderr: {}",
+            stderr
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(stdout, "path-sensitive-ok\n", "expected sibling file output");
+    });
+}
+
+#[test]
+fn integration_seccomp_descendant_exec_allow() {
+    run_with_timeout(Duration::from_secs(3), || {
+        let dir = tempdir().expect("create tempdir");
+        let child_binary = dir.path().join("child-true");
+        std::fs::copy("/bin/true", &child_binary).expect("copy child binary");
+        let mut perms = std::fs::metadata(&child_binary)
+            .expect("metadata child binary")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&child_binary, perms).expect("chmod child binary");
+
+        let command = format!("\"{}\"", child_binary.display());
+        let out = Command::new(bin_path())
+            .args(&[
+                "--seccomp-all-syscalls",
+                "--allow-path",
+                "%system_bins@rx",
+                "--allow-path",
+                "%system_libs@r",
+                "--allow-path",
+                child_binary.to_str().unwrap(),
+                "--",
+                "/bin/sh",
+                "-c",
+                &command,
+            ])
+            .output()
+            .expect("failed to run cage-box");
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "expected descendant exec allow to succeed, got stderr: {}",
+            stderr
+        );
+    });
+}
+
+#[test]
+fn integration_seccomp_descendant_relative_exec_allow() {
+    run_with_timeout(Duration::from_secs(3), || {
+        let dir = tempdir().expect("create tempdir");
+        let child_binary = dir.path().join("child-true");
+        std::fs::copy("/bin/true", &child_binary).expect("copy child binary");
+        let mut perms = std::fs::metadata(&child_binary)
+            .expect("metadata child binary")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&child_binary, perms).expect("chmod child binary");
+
+        let out = Command::new(bin_path())
+            .current_dir(dir.path())
+            .args(&[
+                "--seccomp-all-syscalls",
+                "--allow-path",
+                "%system_bins@rx",
+                "--allow-path",
+                "%system_libs@r",
+                "--allow-path",
+                child_binary.to_str().unwrap(),
+                "--",
+                "/bin/sh",
+                "-c",
+                "./child-true",
+            ])
+            .output()
+            .expect("failed to run cage-box");
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "expected relative descendant exec allow to succeed, got stderr: {}",
+            stderr
+        );
+    });
+}
+
+#[test]
+fn integration_seccomp_descendant_exec_deny() {
+    run_with_timeout(Duration::from_secs(3), || {
+        let dir = tempdir().expect("create tempdir");
+        let child_binary = dir.path().join("child-true");
+        std::fs::copy("/bin/true", &child_binary).expect("copy child binary");
+        let mut perms = std::fs::metadata(&child_binary)
+            .expect("metadata child binary")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&child_binary, perms).expect("chmod child binary");
+
+        let command = format!("\"{}\"", child_binary.display());
+        let out = Command::new(bin_path())
+            .args(&[
+                "--seccomp-all-syscalls",
+                "--allow-path",
+                "%system_bins@rx",
+                "--allow-path",
+                "%system_libs@r",
+                "--",
+                "/bin/sh",
+                "-c",
+                &command,
+            ])
+            .output()
+            .expect("failed to run cage-box");
+
+        assert!(
+            !out.status.success(),
+            "expected descendant exec deny to fail"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Operation not permitted")
+                || stderr.contains("Permission denied")
+                || stderr.contains("not found"),
+            "expected descendant exec denial stderr, got: {}",
+            stderr
+        );
+    });
+}
+
+#[test]
+fn integration_seccomp_descendant_exec_missing_returns_enoent() {
+    run_with_timeout(Duration::from_secs(3), || {
+        let dir = tempdir().expect("create tempdir");
+        let missing = dir.path().join("does-not-exist");
+        let out = Command::new(bin_path())
+            .args(&[
+                "--seccomp-all-syscalls",
+                "--allow-path",
+                "%system_bins@rx",
+                "--allow-path",
+                "%system_libs@r",
+                "--",
+                "/usr/bin/env",
+                missing.to_str().unwrap(),
+            ])
+            .output()
+            .expect("failed to run cage-box");
+
+        assert!(
+            !out.status.success(),
+            "expected missing descendant exec to fail"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("No such file or directory"),
+            "expected ENOENT stderr, got: {}",
+            stderr
+        );
+        assert!(
+            !stderr.contains("Invalid argument"),
+            "expected ENOENT instead of EINVAL, got: {}",
+            stderr
+        );
+    });
+}

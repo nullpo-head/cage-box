@@ -31,6 +31,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::exec::ExecSession;
 use crate::rules::{FdBackedPath, FdBackedPathFlags, Permissions};
 use crate::seccomp::{
     self, PeekError, ProcessMemory, copy_process_bytes, copy_process_path, copy_process_string,
@@ -75,6 +76,7 @@ static EXTRA_SYSCALLS_TO_MONITOR: &[i32] = &[
     libc::SYS_open as i32,
     libc::SYS_openat as i32,
     libc::SYS_openat2 as i32,
+    libc::SYS_execveat as i32,
     libc::SYS_mkdir as i32,
     libc::SYS_mkdirat as i32,
     libc::SYS_rmdir as i32,
@@ -115,19 +117,27 @@ pub fn setup_seccomp_filter(monitor_all_syscalls: bool) -> Result<RawFd> {
 }
 
 /// Starts a background thread to monitor and hadle seccomp notifications.
-pub fn start_monitoring(notif_fd: OwnedFd, policy: impl Policy + 'static) {
+pub fn start_monitoring(
+    notif_fd: OwnedFd,
+    policy: impl Policy + 'static,
+    exec_session: Option<ExecSession>,
+) {
     let _ = std::thread::spawn(move || {
         if is_self_ugid_switchable().expect("Failed to test uid/gid switchability") {
             debug!("The monitor thread can switch its effective uid/gid");
-            start_monitoring_inner::<EffectiveUidGid>(notif_fd, policy);
+            start_monitoring_inner::<EffectiveUidGid>(notif_fd, policy, exec_session);
         } else {
             debug!("The monitor thread cannot switch its effective uid/gid");
-            start_monitoring_inner::<UgidNoOp>(notif_fd, policy);
+            start_monitoring_inner::<UgidNoOp>(notif_fd, policy, exec_session);
         }
     });
 }
 
-fn start_monitoring_inner<U: UidGidRAII>(notif_fd: OwnedFd, policy: impl Policy) {
+fn start_monitoring_inner<U: UidGidRAII>(
+    notif_fd: OwnedFd,
+    policy: impl Policy,
+    exec_session: Option<ExecSession>,
+) {
     let memory_warning_shown = Mutex::new(HashSet::<u32>::new());
     monitor_seccomp_notifications(notif_fd.as_fd(), |req| {
         let req = ScmpNotifReqContext {
@@ -136,7 +146,14 @@ fn start_monitoring_inner<U: UidGidRAII>(notif_fd: OwnedFd, policy: impl Policy)
         };
         trace!("Received seccomp notification: {:?}", req);
 
-        let syscall_result = handle_path_syscall::<_, U>(&req, &policy);
+        if let Some(exec_session) = &exec_session {
+            if exec_session.handle_execveat_notify(&req.req, req.notif_fd, &policy) {
+                return;
+            }
+        }
+
+        let syscall_result =
+            handle_path_syscall_with_exec::<_, U>(&req, &policy, exec_session.as_ref());
 
         // If the emulated system call needs to return a FD, inject the result FD and send it to the target atomically.
         if let Ok(NotifiedSyscallResult::Fd(fd)) = &syscall_result {
@@ -539,9 +556,18 @@ enum NotifiedSyscallResult {
     Fd(OwnedFd),
 }
 
+#[allow(dead_code)]
 fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
     req: C,
     policy: &impl Policy,
+) -> SysResult<NotifiedSyscallResult> {
+    handle_path_syscall_with_exec::<C, Ugid>(req, policy, None)
+}
+
+fn handle_path_syscall_with_exec<C: SeccompContext, Ugid: UidGidRAII>(
+    req: C,
+    policy: &impl Policy,
+    exec_session: Option<&ExecSession>,
 ) -> SysResult<NotifiedSyscallResult> {
     debug!(
         "handling syscall {:?}",
@@ -1227,6 +1253,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             let fd = handle_open::<_, Ugid>(
                 req,
                 policy,
+                exec_session,
                 libc::AT_FDCWD as u64,
                 pathname_ptr,
                 oflags,
@@ -1241,7 +1268,15 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             let pathname_ptr = req.arg(1);
             let oflags = nix::fcntl::OFlag::from_bits_retain(req.arg(2) as i32);
             let mode = nix::sys::stat::Mode::from_bits_retain(req.arg(3) as u32);
-            let fd = handle_open::<_, Ugid>(req, policy, dirfd, pathname_ptr, oflags, mode)?;
+            let fd = handle_open::<_, Ugid>(
+                req,
+                policy,
+                exec_session,
+                dirfd,
+                pathname_ptr,
+                oflags,
+                mode,
+            )?;
             Ok(NotifiedSyscallResult::Fd(fd))
         }
         // This syscall is implemented but not monitored yet, since we monitor
@@ -1373,6 +1408,7 @@ fn handle_mknod<C: SeccompContext, Ugid: UidGidRAII>(
 fn handle_open<C: SeccompContext, Ugid: UidGidRAII>(
     req: C,
     policy: &impl Policy,
+    exec_session: Option<&ExecSession>,
     dirfd: u64,
     pathname_ptr: u64,
     oflags: nix::fcntl::OFlag,
@@ -1421,6 +1457,7 @@ fn handle_open<C: SeccompContext, Ugid: UidGidRAII>(
     let fd = match open_existing_path::<_, Ugid>(
         &req,
         policy,
+        exec_session,
         resolution_flag,
         dirfd,
         pathname_ptr,
@@ -1434,6 +1471,7 @@ fn handle_open<C: SeccompContext, Ugid: UidGidRAII>(
                 Err(SyscallError::Errno(Errno::EEXIST)) => open_existing_path::<_, Ugid>(
                     &req,
                     policy,
+                    exec_session,
                     resolution_flag,
                     dirfd,
                     pathname_ptr,
@@ -1452,13 +1490,20 @@ fn handle_open<C: SeccompContext, Ugid: UidGidRAII>(
 fn open_existing_path<C: SeccompContext, Ugid: UidGidRAII>(
     req: &C,
     policy: &impl Policy,
+    exec_session: Option<&ExecSession>,
     resolution_flag: i32,
     dirfd: u64,
     pathname_ptr: u64,
     oflags: nix::fcntl::OFlag,
     mode: nix::sys::stat::Mode,
 ) -> Result<OwnedFd, SyscallError> {
-    let path = resolve_path_at_with_flags(req.pid(), dirfd, pathname_ptr, resolution_flag as u64);
+    let path = resolve_path_for_open(
+        req.pid(),
+        dirfd,
+        pathname_ptr,
+        resolution_flag as u64,
+        exec_session,
+    );
 
     let path = path.with_context(|| format!("Failed to resolve path"))?;
 
@@ -1483,6 +1528,29 @@ fn open_existing_path<C: SeccompContext, Ugid: UidGidRAII>(
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
 
     Ok(fd)
+}
+
+fn resolve_path_for_open(
+    pid: u32,
+    dirfd: u64,
+    pathname_ptr: u64,
+    flags: u64,
+    exec_session: Option<&ExecSession>,
+) -> SysResult<FdBackedPath> {
+    let requested_path = copy_process_path(pid, pathname_ptr)
+        .with_context(|| "[monitor] Failed to read path string from the target")?;
+    if requested_path.is_absolute() {
+        if let Some(exec_session) = exec_session {
+            if let Some(exec_path) = exec_session.resolve_script_fd_path(pid, &requested_path) {
+                trace!(
+                    "resolving script fd alias {:?} for pid {} to original path {:?}",
+                    requested_path, pid, exec_path
+                );
+                return Ok(FdBackedPath::open(&exec_path, FdBackedPathFlags::NONE)?);
+            }
+        }
+    }
+    resolve_path_at_with_flags(pid, dirfd, pathname_ptr, flags)
 }
 
 fn create_path<C: SeccompContext, Ugid: UidGidRAII>(

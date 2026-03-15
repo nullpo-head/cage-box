@@ -405,11 +405,46 @@ pub fn addfd_and_respond(
     fd: BorrowedFd,
     open_flags: u32,
 ) -> nix::Result<libc::c_int> {
+    addfd(
+        notif_fd,
+        request_id,
+        fd,
+        0,
+        open_flags,
+        libseccomp_sys::SECCOMP_ADDFD_FLAG_SEND,
+    )
+}
+
+pub fn addfd_setfd(
+    notif_fd: BorrowedFd,
+    request_id: u64,
+    fd: BorrowedFd,
+    newfd: u32,
+    open_flags: u32,
+) -> nix::Result<libc::c_int> {
+    addfd(
+        notif_fd,
+        request_id,
+        fd,
+        newfd,
+        open_flags,
+        libseccomp_sys::SECCOMP_ADDFD_FLAG_SETFD,
+    )
+}
+
+fn addfd(
+    notif_fd: BorrowedFd,
+    request_id: u64,
+    fd: BorrowedFd,
+    newfd: u32,
+    open_flags: u32,
+    flags: u32,
+) -> nix::Result<libc::c_int> {
     let addfd = libseccomp_sys::seccomp_notif_addfd {
         id: request_id,
-        flags: libseccomp_sys::SECCOMP_ADDFD_FLAG_SEND,
+        flags,
         srcfd: fd.as_raw_fd() as u32,
-        newfd: 0,
+        newfd,
         newfd_flags: open_flags,
     };
     // SAFETY: notif_fd is valid during this call since it's a borrowed FD, and

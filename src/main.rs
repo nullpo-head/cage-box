@@ -17,15 +17,13 @@ use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 use log::{debug, error};
 use nix::{
-    sys::wait::{WaitStatus, waitpid},
+    sys::{ptrace, signal},
     unistd,
 };
-use std::{
-    os::unix::process::CommandExt,
-    process::{Command, exit},
-};
+use std::{ffi::OsString, os::unix::process::CommandExt, process::Command};
 
 mod cli;
+mod exec;
 mod interactive;
 mod landlock;
 mod monitor;
@@ -35,13 +33,19 @@ mod seccomp;
 mod sys_util;
 
 use crate::cli::Cli;
+use crate::exec::{ExecSession, run_shebang_trampoline, setup_ptrace_exec_filter, wait_for_child_exit};
 use crate::interactive::{InteractivePolicy, TerminalPrompt};
 use crate::monitor::{setup_seccomp_filter, start_monitoring};
 use crate::rule_language::{FileRuleExporter, load_rule_file, save_rule_file};
-use crate::rules::{Rule, RuleSet, SystemResolver};
+use crate::rules::{Permissions, Rule, RuleSet, SystemResolver};
 use crate::sys_util::create_unix_socketpair;
 
 fn main() -> Result<()> {
+    let raw_args: Vec<OsString> = std::env::args_os().collect();
+    if raw_args.get(1).and_then(|arg| arg.to_str()) == Some("shebang") {
+        return run_shebang_trampoline(&raw_args[2..]);
+    }
+
     let args = Cli::parse();
 
     env_logger::Builder::new()
@@ -74,6 +78,21 @@ fn main() -> Result<()> {
 
     let mut command = Command::new(&args.command);
     command.args(&args.args);
+    let enable_exec_tracing = args.interactive || args.seccomp_all_syscalls;
+    let cage_box_path = std::env::current_exe()
+        .with_context(|| "Failed to resolve the Cage Box executable path")?
+        .canonicalize()
+        .with_context(|| "Failed to canonicalize the Cage Box executable path")?;
+
+    if enable_exec_tracing {
+        ruleset
+            .rules
+            .push(Rule::Allow(Permissions::READ | Permissions::EXECUTE, cage_box_path.clone()));
+        ruleset.rules.extend(
+            Rule::allow_from_path(Permissions::READ, "%system_libs", &resolver)
+                .with_context(|| "Failed to allow system libraries for shebang trampoline")?,
+        );
+    }
 
     // SAFETY: We do not have any threads at this point
     let child = match unsafe { unistd::fork().with_context(|| "Failed to fork child process")? } {
@@ -86,6 +105,14 @@ fn main() -> Result<()> {
                 uxsock_child
                     .send_fd(notif_fd)
                     .with_context(|| "Failed to send a notification fd")?;
+
+                if enable_exec_tracing {
+                    ptrace::traceme().with_context(|| "Failed to enable ptrace tracing")?;
+                    setup_ptrace_exec_filter()
+                        .with_context(|| "Failed to install ptrace exec filter")?;
+                    signal::raise(signal::Signal::SIGSTOP)
+                        .with_context(|| "Failed to stop for the ptrace monitor")?;
+                }
 
                 // Wait for the ready signal from the parent.
                 uxsock_child.pong()?;
@@ -122,32 +149,24 @@ fn main() -> Result<()> {
         .pop()
         .with_context(|| "No notification fd was sent from the child")?;
 
+    let exec_session = if enable_exec_tracing {
+        Some(ExecSession::new_with_cage_box_path(cage_box_path))
+    } else {
+        None
+    };
+
     if args.interactive {
         let mut policy = InteractivePolicy::new(ruleset.clone(), TerminalPrompt::new());
         if let Some(path) = args.output_rule_file {
             policy.set_exporter(FileRuleExporter::new(path));
         }
-        start_monitoring(notif_fd, policy);
+        start_monitoring(notif_fd, policy, exec_session.clone());
     } else {
-        start_monitoring(notif_fd, ruleset.clone());
+        start_monitoring(notif_fd, ruleset.clone(), exec_session.clone());
     }
 
-    // Let the child do exec
-    uxsock_parent.ping()?;
-    let status = waitpid(child, None).with_context(|| "Failed to wait for child process")?;
-
-    match status {
-        WaitStatus::Exited(_, code) => {
-            debug!("Child exited with code {}", code);
-            exit(code);
-        }
-        WaitStatus::Signaled(_, signal, _) => {
-            debug!("Child signaled: {:?}", signal);
-            exit(1);
-        }
-        _ => {
-            error!("[BUG] status should not be {:?}", status);
-            exit(1);
-        }
-    }
+    let exit_code = wait_for_child_exit(child, &uxsock_parent, exec_session)
+        .with_context(|| "Failed while monitoring the child process")?;
+    debug!("Child completed with exit code {}", exit_code);
+    std::process::exit(exit_code);
 }
