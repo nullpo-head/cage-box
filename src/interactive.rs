@@ -90,9 +90,12 @@ impl UserPrompt for TerminalPrompt {
             io::stdout().flush().unwrap();
 
             let mut input = String::new();
-            if io::stdin().read_line(&mut input).is_err() {
-                // EOF or error, default to deny for safety
-                return Decision::Deny(path.to_path_buf(), perms);
+            match io::stdin().read_line(&mut input) {
+                Ok(0) | Err(_) => {
+                    // EOF or an error, default to deny for safety
+                    return Decision::Deny(path.to_path_buf(), perms);
+                }
+                Ok(_) => {}
             }
 
             let input_trim = input.trim();
