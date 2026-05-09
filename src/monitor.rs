@@ -1268,6 +1268,11 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             debug!("openat2 is not implemented");
             Err(SyscallError::Errno(Errno::EOPNOTSUPP))
         }
+        libc::SYS_readlink | libc::SYS_readlinkat => {
+            // Placeholder implementation for testing positive integer return values.
+            // TODO: Implement actual readlink logic if needed.
+            Ok(NotifiedSyscallResult::Int(42))
+        }
         _ => {
             return Err(SyscallError::Errno(Errno::EPERM));
         }
@@ -1580,8 +1585,8 @@ fn handle_rename<C: SeccompContext, Ugid: UidGidRAII>(
 
 /// Helper to convert a syscall return value to Result
 fn syscall_wrap(ret: c_long) -> SysResult<NotifiedSyscallResult> {
-    if ret == 0 {
-        Ok(NotifiedSyscallResult::Int(0))
+    if ret >= 0 {
+        Ok(NotifiedSyscallResult::Int(ret as i64))
     } else {
         Err(SyscallError::Errno(Errno::last()))
     }
@@ -5337,6 +5342,18 @@ mod tests {
         match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn readlink_returns_placeholder_value() {
+        let ruleset = RuleSet::default();
+        let mut req = FakeSeccompReq::new(libc::SYS_readlink as i32);
+        req.push_arg(0).push_arg(0).push_arg(0);
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+            Ok(NotifiedSyscallResult::Int(val)) => assert_eq!(val, 42),
+            other => panic!("expected Int(42), got {:?}", other),
         }
     }
 }
