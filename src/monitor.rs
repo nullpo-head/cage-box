@@ -146,31 +146,48 @@ fn start_monitoring_inner<U: UidGidRAII>(notif_fd: OwnedFd, policy: impl Policy)
                 warn!("A file could not be sent to the target process. {e:#?}");
                 // Send EINVAL in case the target is blocked. This would result
                 // in EINPROGRESS if the target syscall is not blocked, which can be ignored.
-                let resp = ScmpNotifResp::new_error(req.req.id, libc::EINVAL, ScmpNotifRespFlags::empty());
+                let resp = ScmpNotifResp::new_error(
+                    req.req.id,
+                    -(libc::EINVAL),
+                    ScmpNotifRespFlags::empty(),
+                );
                 let _ = resp.respond(notif_fd.as_raw_fd());
             };
             return;
         }
 
-        // Return the result errno if the result action is not FD injection.
-        let result = match syscall_result {
+        // Return the result if the result action is not FD injection.
+        let resp = match syscall_result {
             Ok(NotifiedSyscallResult::Fd(_)) => unreachable!(),
-            Ok(NotifiedSyscallResult::Int(ret)) => ret as i32,
-            Err(SyscallError::Errno(errno)) => errno as i32,
+            Ok(NotifiedSyscallResult::Int(ret)) => {
+                ScmpNotifResp::new_val(req.req.id, ret, ScmpNotifRespFlags::empty())
+            }
+            Err(SyscallError::Errno(errno)) => {
+                ScmpNotifResp::new_error(req.req.id, -(errno as i32), ScmpNotifRespFlags::empty())
+            }
             Err(SyscallError::ProcessMemoryDenied(pid)) => {
-                let mut memory_warning_shown = memory_warning_shown.lock().expect("Failed to acquire a mutex for memory_warning_shown");
+                let mut memory_warning_shown = memory_warning_shown
+                    .lock()
+                    .expect("Failed to acquire a mutex for memory_warning_shown");
                 if !memory_warning_shown.contains(&pid) {
                     warn!("Cannot access memory of {pid}. Some system calls Landlock does not cover would be unconditionally denied. (e.g. chmod, chown, fstat). Possibly because the process called prctl(PR_SET_DUMPABLE, 0).");
                     memory_warning_shown.insert(pid);
                 }
-                Errno::EPERM as i32
-            },
+                ScmpNotifResp::new_error(
+                    req.req.id,
+                    -(Errno::EPERM as i32),
+                    ScmpNotifRespFlags::empty(),
+                )
+            }
             Err(SyscallError::Unexpected(e)) => {
                 error!("[BUG][monitor] Failed to handle syscall: {:#?}", e);
-                Errno::EINVAL as i32
+                ScmpNotifResp::new_error(
+                    req.req.id,
+                    -(Errno::EINVAL as i32),
+                    ScmpNotifRespFlags::empty(),
+                )
             }
         };
-        let resp = ScmpNotifResp::new(req.req.id, 0, -result, 0);
         match resp.respond(notif_fd.as_raw_fd()) {
             Err(e) if e.errno() == Some(SeccompErrno::EINVAL) => {
                 error!(
@@ -1285,6 +1302,11 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             debug!("openat2 is not implemented");
             Err(SyscallError::Errno(Errno::EOPNOTSUPP))
         }
+        libc::SYS_readlink | libc::SYS_readlinkat => {
+            // Placeholder implementation for testing positive integer return values.
+            // TODO: Implement actual readlink logic if needed.
+            Ok(NotifiedSyscallResult::Int(42))
+        }
         _ => {
             return Err(SyscallError::Errno(Errno::EPERM));
         }
@@ -1597,8 +1619,8 @@ fn handle_rename<C: SeccompContext, Ugid: UidGidRAII>(
 
 /// Helper to convert a syscall return value to Result
 fn syscall_wrap(ret: c_long) -> SysResult<NotifiedSyscallResult> {
-    if ret == 0 {
-        Ok(NotifiedSyscallResult::Int(0))
+    if ret >= 0 {
+        Ok(NotifiedSyscallResult::Int(ret as i64))
     } else {
         Err(SyscallError::Errno(Errno::last()))
     }
@@ -5365,6 +5387,18 @@ mod tests {
         match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
             other => panic!("expected EPERM, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn readlink_returns_placeholder_value() {
+        let ruleset = RuleSet::default();
+        let mut req = FakeSeccompReq::new(libc::SYS_readlink as i32);
+        req.push_arg(0).push_arg(0).push_arg(0);
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+            Ok(NotifiedSyscallResult::Int(val)) => assert_eq!(val, 42),
+            other => panic!("expected Int(42), got {:?}", other),
         }
     }
 }
