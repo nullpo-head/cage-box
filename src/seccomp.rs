@@ -698,6 +698,7 @@ mod tests {
         let (sender, receiver) = create_unix_socketpair().unwrap();
         let (tx, rx) = mpsc::channel();
 
+        // SAFETY: fork() is safe in this test as it is single-threaded.
         match unsafe { fork() } {
             Ok(ForkResult::Parent { child, .. }) => {
                 drop(sender);
@@ -772,6 +773,7 @@ mod tests {
                 // Attempt to call chmod, which should be trapped
                 debug!("[child] Attempting to call chmod");
                 let path = CString::new(temp_file.path().as_os_str().as_bytes()).unwrap();
+                // SAFETY: Calling chmod is safe in this test.
                 let result = unsafe { libc::chmod(path.as_ptr(), 0o777) };
                 debug!("[child] chmod result: {}", result);
 
@@ -826,6 +828,7 @@ mod tests {
         let (sender, receiver) = create_unix_socketpair().unwrap();
         let (msg_r, msg_w) = unistd::pipe().unwrap();
 
+        // SAFETY: fork() is safe in this test as it is single-threaded.
         match unsafe { fork() } {
             Ok(ForkResult::Parent { child, .. }) => {
                 drop(sender);
@@ -885,6 +888,7 @@ mod tests {
                 sender.pong().unwrap();
 
                 let path = CString::new(temp.path().as_os_str().as_bytes()).unwrap();
+                // SAFETY: Calling openat via syscall is safe in this test.
                 let fd = unsafe {
                     libc::syscall(
                         libc::SYS_openat,
@@ -899,9 +903,11 @@ mod tests {
                     exit(1);
                 }
 
+                // SAFETY: Calling fcntl is safe in this test.
                 let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
                 if fd_flags & libc::FD_CLOEXEC == 0 {
                     let _ = unistd::write(&msg_w, b"err nocloexec");
+                    // SAFETY: Closing the FD is safe.
                     unsafe {
                         libc::close(fd);
                     }
@@ -909,10 +915,12 @@ mod tests {
                 }
 
                 let mut buf = [0u8; 64];
+                // SAFETY: Reading from the FD into the buffer is safe.
                 let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
                 if n < 0 {
                     let msg = format!("err read {}", Errno::last_raw());
                     let _ = unistd::write(&msg_w, msg.as_bytes());
+                    // SAFETY: Closing the FD is safe.
                     unsafe {
                         libc::close(fd);
                     }
@@ -922,6 +930,7 @@ mod tests {
                 if read_back != CONTENTS {
                     let msg = format!("err content {:?}", read_back);
                     let _ = unistd::write(&msg_w, msg.as_bytes());
+                    // SAFETY: Closing the FD is safe.
                     unsafe {
                         libc::close(fd);
                     }
@@ -930,6 +939,7 @@ mod tests {
 
                 let msg = format!("ok {}", fd);
                 let _ = unistd::write(&msg_w, msg.as_bytes());
+                // SAFETY: Closing the FD is safe.
                 unsafe {
                     libc::close(fd);
                 }

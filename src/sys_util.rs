@@ -77,10 +77,13 @@ impl UnixSocket {
         match msg.cmsgs()?.into_iter().next() {
             Some(ControlMessageOwned::ScmRights(fds)) => {
                 if !fds.is_empty() {
-                    unsafe {
-                        // SAFETY: FDs sent by SCM_RIGHTS are valid and not owned by anyone
-                        return Ok(fds.into_iter().map(|fd| OwnedFd::from_raw_fd(fd)).collect());
-                    }
+                    // SAFETY: The file descriptors received via SCM_RIGHTS are newly
+                    // created in this process by the kernel and are not owned by
+                    // any other OwnedFd instance yet.
+                    return Ok(fds
+                        .into_iter()
+                        .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+                        .collect());
                 }
             }
             _ => bail!("Expected SCM_RIGHTS control message"),
@@ -120,27 +123,23 @@ impl EffectiveUidGid {
         // Since libc and nix wrappers of sete[ug]id change IDs of all threads in
         // the process, use the syscalls to avoid affecting other threads.
         if egid != original_gid {
-            unsafe {
-                // SAFETY: setresgid does not violate any memory safety
-                if libc::syscall(libc::SYS_setresgid, -1, egid, -1) != 0 {
-                    bail!(
-                        "failed to setresgid to {} due to {}",
-                        egid,
-                        nix::errno::Errno::last()
-                    );
-                }
+            // SAFETY: setresgid does not violate any memory safety
+            if unsafe { libc::syscall(libc::SYS_setresgid, -1, egid, -1) } != 0 {
+                bail!(
+                    "failed to setresgid to {} due to {}",
+                    egid,
+                    nix::errno::Errno::last()
+                );
             }
         }
         if euid != original_uid {
-            unsafe {
-                // SAFETY: setresuid does not violate any memory safety
-                if libc::syscall(libc::SYS_setresuid, -1, euid, -1) != 0 {
-                    bail!(
-                        "failed to setresuid to {} due to {}",
-                        euid,
-                        nix::errno::Errno::last()
-                    );
-                }
+            // SAFETY: setresuid does not violate any memory safety
+            if unsafe { libc::syscall(libc::SYS_setresuid, -1, euid, -1) } != 0 {
+                bail!(
+                    "failed to setresuid to {} due to {}",
+                    euid,
+                    nix::errno::Errno::last()
+                );
             }
         }
 
@@ -156,27 +155,25 @@ impl EffectiveUidGid {
 impl Drop for EffectiveUidGid {
     fn drop(&mut self) {
         if self.euid != self.original_uid {
-            unsafe {
-                // SAFETY: setresuid does not violate any memory safety
-                if libc::syscall(libc::SYS_setresuid, -1, self.original_uid, -1) != 0 {
-                    panic!(
-                        "[cage-box] panic: failed to restore original uid {} due to {}",
-                        self.original_uid,
-                        nix::errno::Errno::last()
-                    );
-                }
+            // SAFETY: Restoring the original UID via syscall is safe as it
+            // only affects process credentials and doesn't violate memory safety.
+            if unsafe { libc::syscall(libc::SYS_setresuid, -1, self.original_uid, -1) } != 0 {
+                panic!(
+                    "[cage-box] panic: failed to restore original uid {} due to {}",
+                    self.original_uid,
+                    nix::errno::Errno::last()
+                );
             }
         }
         if self.egid != self.original_gid {
-            unsafe {
-                // SAFETY: setresgid does not violate any memory safety
-                if libc::syscall(libc::SYS_setresgid, -1, self.original_gid, -1) != 0 {
-                    panic!(
-                        "[cage-box] panic: failed to restore original gid {} due to {}",
-                        self.original_gid,
-                        nix::errno::Errno::last()
-                    );
-                }
+            // SAFETY: Restoring the original GID via syscall is safe as it
+            // only affects process credentials and doesn't violate memory safety.
+            if unsafe { libc::syscall(libc::SYS_setresgid, -1, self.original_gid, -1) } != 0 {
+                panic!(
+                    "[cage-box] panic: failed to restore original gid {} due to {}",
+                    self.original_gid,
+                    nix::errno::Errno::last()
+                );
             }
         }
     }

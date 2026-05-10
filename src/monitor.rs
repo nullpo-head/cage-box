@@ -605,6 +605,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             let _ugid_guard = Ugid::set_eid_of(req.pid())?;
             req.validate()?;
 
+            // SAFETY: `name` is a valid pointer to a valid CString.
             syscall_wrap(unsafe {
                 libc::syscall(
                     libc::SYS_mkdirat,
@@ -625,6 +626,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             let _ugid_guard = Ugid::set_eid_of(req.pid())?;
             req.validate()?;
 
+            // SAFETY: `name` is a valid pointer to a valid CString.
             syscall_wrap(unsafe {
                 libc::syscall(
                     libc::SYS_mkdirat,
@@ -650,6 +652,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             let _ugid_guard = Ugid::set_eid_of(req.pid())?;
             req.validate()?;
 
+            // SAFETY: `name` is a valid pointer to a valid CString.
             syscall_wrap(unsafe {
                 libc::syscall(
                     libc::SYS_unlinkat,
@@ -687,6 +690,9 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             let _ugid_guard = Ugid::set_eid_of(req.pid())?;
             req.validate()?;
 
+            // SAFETY: Calling utimensat via syscall is safe as it only updates
+            // file timestamps and doesn't violate memory safety. The path is
+            // empty as we use AT_EMPTY_PATH to operate on the file descriptor directly.
             syscall_wrap(unsafe {
                 libc::syscall(
                     libc::SYS_utimensat,
@@ -729,6 +735,9 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             let _ugid_guard = Ugid::set_eid_of(req.pid())?;
             req.validate()?;
 
+            // SAFETY: Calling utimensat via syscall is safe as it only updates
+            // file timestamps and doesn't violate memory safety. The path is
+            // empty as we use AT_EMPTY_PATH to operate on the file descriptor directly.
             syscall_wrap(unsafe {
                 libc::syscall(
                     libc::SYS_utimensat,
@@ -772,6 +781,9 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             let _ugid_guard = Ugid::set_eid_of(req.pid())?;
             req.validate()?;
 
+            // SAFETY: Calling utimensat via syscall is safe as it only updates
+            // file timestamps and doesn't violate memory safety. The path is
+            // empty as we use AT_EMPTY_PATH to operate on the file descriptor directly.
             syscall_wrap(unsafe {
                 libc::syscall(
                     libc::SYS_utimensat,
@@ -815,6 +827,9 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             let _ugid_guard = Ugid::set_eid_of(req.pid())?;
             req.validate()?;
 
+            // SAFETY: Calling utimensat via syscall is safe as it only updates
+            // file timestamps and doesn't violate memory safety. The path is
+            // empty as we use AT_EMPTY_PATH to operate on the file descriptor directly.
             syscall_wrap(unsafe {
                 libc::syscall(
                     libc::SYS_utimensat,
@@ -877,6 +892,8 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             let _ugid_guard = Ugid::set_eid_of(req.pid())?;
             req.validate()?;
 
+            // SAFETY: Calling fchmodat2 via syscall is safe as it only updates
+            // file permissions and doesn't violate memory safety.
             return syscall_wrap(unsafe {
                 libc::syscall(
                     libc::SYS_fchmodat2,
@@ -1070,6 +1087,9 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             let _ugid_guard = Ugid::set_eid_of(req.pid())?;
             req.validate()?;
 
+            // SAFETY: setxattr is safe as it only sets extended attributes.
+            // All pointers passed are valid: path.cpath() is a CString,
+            // name is a CString, and value is a byte buffer.
             syscall_wrap(unsafe {
                 libc::setxattr(
                     path.cpath().as_ptr(),
@@ -1155,6 +1175,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             let _ugid_guard = Ugid::set_eid_of(req.pid())?;
             req.validate()?;
 
+            // SAFETY: `name` is a valid pointer to a valid CString.
             syscall_wrap(unsafe {
                 libc::syscall(
                     libc::SYS_unlinkat,
@@ -1189,6 +1210,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             let _ugid_guard = Ugid::set_eid_of(req.pid())?;
             req.validate()?;
 
+            // SAFETY: `name` is a valid pointer to a valid CString.
             syscall_wrap(unsafe {
                 libc::syscall(
                     libc::SYS_unlinkat,
@@ -1307,6 +1329,7 @@ fn handle_link<C: SeccompContext, Ugid: UidGidRAII>(
     let _ugid_guard = Ugid::set_eid_of(req.pid())?;
     req.validate()?;
 
+    // SAFETY: `name` and `old_path` are valid pointers to valid CStrings.
     syscall_wrap(unsafe {
         libc::syscall(
             libc::SYS_linkat,
@@ -1342,14 +1365,12 @@ fn handle_symlink<C: SeccompContext, Ugid: UidGidRAII>(
     let _ugid_guard = Ugid::set_eid_of(req.pid())?;
     req.validate()?;
 
-    syscall_wrap(unsafe {
-        libc::syscall(
-            libc::SYS_symlinkat,
-            target.as_ptr(),
-            new_parent.fd().as_raw_fd(),
-            name.as_ptr(),
-        )
-    })
+    nix::unistd::symlinkat(
+        target.as_c_str(),
+        Some(new_parent.fd().as_raw_fd()),
+        name.as_c_str(),
+    )?;
+    Ok(NotifiedSyscallResult::Int(0))
 }
 
 fn handle_mknod<C: SeccompContext, Ugid: UidGidRAII>(
@@ -1370,6 +1391,7 @@ fn handle_mknod<C: SeccompContext, Ugid: UidGidRAII>(
     let _ugid_guard = Ugid::set_eid_of(req.pid())?;
     req.validate()?;
 
+    // SAFETY: `name` is a valid pointer to a valid CString.
     syscall_wrap(unsafe {
         libc::syscall(
             libc::SYS_mknodat,
@@ -1561,6 +1583,7 @@ fn handle_rename<C: SeccompContext, Ugid: UidGidRAII>(
     let _ugid_guard = Ugid::set_eid_of(req.pid())?;
     req.validate()?;
 
+    // SAFETY: `old_name` and `new_basename_cstring` are valid pointers to valid CStrings.
     syscall_wrap(unsafe {
         libc::syscall(
             libc::SYS_renameat,
@@ -3493,6 +3516,7 @@ mod tests {
         match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Ok(NotifiedSyscallResult::Int(0)) => {
                 let mut buf = vec![0u8; value.len()];
+                // SAFETY: Calling getxattr in tests is safe.
                 let ret = unsafe {
                     libc::getxattr(
                         path_cstr.as_ptr(),
@@ -3651,6 +3675,7 @@ mod tests {
 
         handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
 
+        // SAFETY: handle_path_syscall succeeded, so stat_buf is initialized.
         let statbuf = unsafe { stat_buf.assume_init() };
         assert_eq!((statbuf.st_mode as u32) & libc::S_IFMT, libc::S_IFREG);
 
@@ -3659,6 +3684,7 @@ mod tests {
 
         handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
 
+        // SAFETY: handle_path_syscall succeeded, so stat_buf is initialized.
         let statbuf = unsafe { stat_buf.assume_init() };
         assert_eq!((statbuf.st_mode as u32) & libc::S_IFMT, libc::S_IFREG);
     }
@@ -3739,6 +3765,7 @@ mod tests {
 
         handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
 
+        // SAFETY: handle_path_syscall succeeded, so stat_buf is initialized.
         let statbuf = unsafe { stat_buf.assume_init() };
         assert_eq!((statbuf.st_mode as u32) & libc::S_IFMT, libc::S_IFREG);
 
@@ -3747,6 +3774,7 @@ mod tests {
 
         handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
 
+        // SAFETY: handle_path_syscall succeeded, so stat_buf is initialized.
         let statbuf = unsafe { stat_buf.assume_init() };
         assert_eq!((statbuf.st_mode as u32) & libc::S_IFMT, libc::S_IFREG);
     }
@@ -3795,6 +3823,7 @@ mod tests {
 
         handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
 
+        // SAFETY: handle_path_syscall succeeded, so stat_buf is initialized.
         let statbuf = unsafe { stat_buf.assume_init() };
         assert_eq!((statbuf.st_mode as u32) & libc::S_IFMT, libc::S_IFREG);
     }
