@@ -15,15 +15,18 @@
  **/
 use anyhow::{Context, Result, anyhow, bail};
 use bitflags::bitflags;
-use log::{debug, trace};
+use log::{debug, error, trace};
 use nix::NixPath;
-use std::cell::OnceCell;
+use nix::fcntl::{OFlag, open, openat, readlinkat};
+use nix::sys::stat::Mode;
+use nix::sys::statfs;
 use std::env;
 use std::ffi::{CStr, CString, OsStr};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
+use std::sync::OnceLock;
 
 use crate::monitor::Policy;
 
@@ -63,8 +66,10 @@ impl FromStr for Permissions {
 #[derive(Debug)]
 pub struct FdBackedPath {
     fd: OwnedFd,
-    cpath: OnceCell<CString>,
+    cpath: OnceLock<CString>,
 }
+
+const SYMLINK_MAX_RECURSION: u32 = 40;
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,22 +84,151 @@ impl FdBackedPath {
     where
         P: NixPath + ?Sized,
     {
-        let mut oflags = nix::fcntl::OFlag::O_PATH | nix::fcntl::OFlag::O_CLOEXEC;
-        if flags.contains(FdBackedPathFlags::SYMLINKS_NO_FOLLOW) {
-            oflags |= nix::fcntl::OFlag::O_NOFOLLOW;
-        };
-        let fd =
-            nix::fcntl::open(path, oflags, nix::sys::stat::Mode::empty()).inspect_err(|e| {
-                let _ = path.with_nix_path(|cstr| {
-                    debug!("Failed to open {} due to {e:?}", cstr.to_string_lossy())
-                });
-            })?;
-        // SAFETY: We just obtained the fd from nix::fcntl::openat
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        Self::open_for_target(
+            path,
+            flags,
+            nix::unistd::getpid().as_raw() as u32,
+            nix::unistd::gettid().as_raw() as u32,
+        )
+    }
+
+    pub fn open_for_target<P>(
+        path: &P,
+        flags: FdBackedPathFlags,
+        pid: u32,
+        tid: u32,
+    ) -> nix::Result<Self>
+    where
+        P: NixPath + ?Sized,
+    {
+        path.with_nix_path(|cstr| {
+            let path_buf = Path::new(OsStr::from_bytes(cstr.to_bytes()));
+            Self::open_at_for_target(None, path_buf, flags, pid, tid)
+        })?
+    }
+
+    pub fn open_at_for_target(
+        dirfd: Option<BorrowedFd<'_>>,
+        path: &Path,
+        flags: FdBackedPathFlags,
+        pid: u32,
+        tid: u32,
+    ) -> nix::Result<Self> {
+        let fd = Self::resolve_path(dirfd, path, flags, pid, tid, SYMLINK_MAX_RECURSION)?;
         Ok(Self {
             fd,
-            cpath: OnceCell::new(),
+            cpath: OnceLock::new(),
         })
+    }
+
+    fn resolve_path(
+        base_fd: Option<BorrowedFd<'_>>,
+        path: &Path,
+        flags: FdBackedPathFlags,
+        pid: u32,
+        tid: u32,
+        recursion_limit: u32,
+    ) -> nix::Result<OwnedFd> {
+        if recursion_limit == 0 {
+            return Err(nix::Error::ELOOP);
+        }
+
+        let mut current_fd = if path.is_absolute() {
+            let fd = open("/", OFlag::O_PATH | OFlag::O_CLOEXEC, Mode::empty())?;
+            // SAFETY: fd is a valid file descriptor newly opened by nix::fcntl::open.
+            unsafe { OwnedFd::from_raw_fd(fd) }
+        } else if let Some(base) = base_fd {
+            let fd = openat(
+                Some(base.as_raw_fd()),
+                ".",
+                OFlag::O_PATH | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )?;
+            // SAFETY: fd is a valid file descriptor newly opened by nix::fcntl::openat.
+            unsafe { OwnedFd::from_raw_fd(fd) }
+        } else {
+            let fd = open(".", OFlag::O_PATH | OFlag::O_CLOEXEC, Mode::empty())?;
+            // SAFETY: fd is a valid file descriptor newly opened by nix::fcntl::open.
+            unsafe { OwnedFd::from_raw_fd(fd) }
+        };
+
+        let components: Vec<_> = path.components().collect();
+        for (i, comp) in components.iter().enumerate() {
+            let is_last = i == components.len() - 1;
+            match comp {
+                Component::RootDir => continue,
+                Component::CurDir => continue,
+                Component::ParentDir => {
+                    let fd = openat(
+                        Some(current_fd.as_raw_fd()),
+                        "..",
+                        OFlag::O_PATH | OFlag::O_CLOEXEC,
+                        Mode::empty(),
+                    )?;
+                    // SAFETY: fd is a valid file descriptor newly opened by nix::fcntl::openat.
+                    current_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+                }
+                Component::Normal(name) => {
+                    let oflags = OFlag::O_PATH | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
+                    let fd = openat(
+                        Some(current_fd.as_raw_fd()),
+                        Path::new(name),
+                        oflags,
+                        Mode::empty(),
+                    )
+                    .inspect_err(|e| debug!("openat failed for {:?}: {}", name, e))?;
+
+                    // SAFETY: fd is a valid file descriptor newly opened by nix::fcntl::openat.
+                    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+
+                    if is_last && flags.contains(FdBackedPathFlags::SYMLINKS_NO_FOLLOW) {
+                        current_fd = fd;
+                        continue;
+                    }
+                    let stat = nix::sys::stat::fstat(fd.as_raw_fd())?;
+                    let is_symlink = nix::sys::stat::SFlag::from_bits_truncate(stat.st_mode)
+                        .contains(nix::sys::stat::SFlag::S_IFLNK);
+                    if !is_symlink {
+                        current_fd = fd;
+                        continue;
+                    }
+
+                    let target_os_str = readlinkat(Some(fd.as_raw_fd()), "")
+                        .inspect_err(|e| debug!("readlinkat failed for {:?}: {}", name, e))?;
+                    let mut target_path = PathBuf::from(target_os_str);
+
+                    // Magic link translation
+                    let fs_stat = statfs::fstatfs(&fd).map_err(|e| {
+                        debug!("fstatfs failed for {:?}: {}", name, e);
+                        e
+                    })?;
+
+                    if fs_stat.filesystem_type() == statfs::PROC_SUPER_MAGIC {
+                        if *name == "self" {
+                            target_path = PathBuf::from(format!("{}", pid));
+                        } else if *name == "thread-self" {
+                            target_path = PathBuf::from(format!("{}/task/{}", pid, tid));
+                        }
+                    }
+
+                    // Resolve symlink target recursively
+                    let resolved_fd = Self::resolve_path(
+                        Some(current_fd.as_fd()),
+                        &target_path,
+                        flags,
+                        pid,
+                        tid,
+                        recursion_limit - 1,
+                    )?;
+                    current_fd = resolved_fd;
+                }
+                Component::Prefix(_) => {
+                    error!("should not be reachable to Prefix");
+                    return Err(nix::Error::ENOENT);
+                }
+            }
+        }
+        Ok(current_fd)
     }
 
     /// Returns a parent directory's path and the filename component.
@@ -145,12 +279,14 @@ impl FdBackedPath {
     }
 
     pub fn cpath(&self) -> &CStr {
-        if self.cpath.get().is_none() {
-            let cstr = CString::new(format!("/proc/self/fd/{}", self.fd.as_raw_fd()))
-                .expect("Cstring conversion failed");
-            let _ = self.cpath.set(cstr);
-        }
-        self.cpath.get().expect("CPath not resolved")
+        self.cpath.get_or_init(|| {
+            CString::new(format!(
+                "/proc/{}/fd/{}",
+                nix::unistd::getpid().as_raw(),
+                self.fd.as_raw_fd()
+            ))
+            .expect("Cstring conversion failed")
+        })
     }
 
     pub fn fd(&self) -> BorrowedFd<'_> {
@@ -783,5 +919,122 @@ mod tests {
         let nested_fd = FdBackedPath::open(&nested_file, FdBackedPathFlags::NONE).unwrap();
 
         assert!(ruleset.left_allows_right_permissions(&nested_fd, &parent_fd));
+    }
+
+    #[test]
+    fn test_fdbackedpath_resolves_proc_self() {
+        let pid = nix::unistd::getpid().as_raw() as u32;
+        let tid = nix::unistd::gettid().as_raw() as u32;
+
+        // Resolving /proc/self/exe should point to the current executable
+        let path = FdBackedPath::open_for_target(
+            Path::new("/proc/self/exe"),
+            FdBackedPathFlags::NONE,
+            pid,
+            tid,
+        )
+        .unwrap();
+        let dest = path.destination().unwrap();
+        let expected = std::fs::read_link("/proc/self/exe").unwrap();
+        assert_eq!(dest, expected);
+    }
+
+    #[test]
+    fn test_fdbackedpath_resolves_proc_self_for_other_pid() {
+        // We can't easily test other PIDs without forking, but we can test that
+        // it translates "self" to the provided PID.
+        let path =
+            FdBackedPath::open_for_target(Path::new("/proc/self"), FdBackedPathFlags::NONE, 1, 1)
+                .unwrap();
+        let dest = path.destination().unwrap();
+        assert_eq!(dest, Path::new("/proc/1"));
+    }
+
+    #[test]
+    fn test_fdbackedpath_resolves_proc_thread_self() {
+        let pid = nix::unistd::getpid().as_raw() as u32;
+        let tid = nix::unistd::gettid().as_raw() as u32;
+
+        let path = FdBackedPath::open_for_target(
+            Path::new("/proc/thread-self"),
+            FdBackedPathFlags::NONE,
+            pid,
+            tid,
+        )
+        .unwrap();
+        let dest = path.destination().unwrap();
+        assert_eq!(dest, Path::new(&format!("/proc/{}/task/{}", pid, tid)));
+    }
+
+    #[test]
+    fn test_fdbackedpath_resolves_proc_thread_self_for_other_pid() {
+        let path = FdBackedPath::open_for_target(
+            Path::new("/proc/thread-self"),
+            FdBackedPathFlags::NONE,
+            1,
+            1,
+        )
+        .unwrap();
+        let dest = path.destination().unwrap();
+        assert_eq!(dest, Path::new("/proc/1/task/1"));
+    }
+
+    #[test]
+    fn test_fdbackedpath_resolves_proc_self_for_indirect_link() {
+        let tmp = TempDir::new().unwrap();
+        let link_path = tmp.path().join("link_to_proc_self");
+        symlink("/proc/self", &link_path).unwrap();
+
+        let path =
+            FdBackedPath::open_for_target(&link_path, FdBackedPathFlags::NONE, 1, 1).unwrap();
+        let dest = path.destination().unwrap();
+        assert_eq!(dest, Path::new("/proc/1"));
+    }
+
+    #[test]
+    fn test_fdbackedpath_resolves_proc_thread_self_for_indirect_link() {
+        let tmp = TempDir::new().unwrap();
+        let link_path = tmp.path().join("link_to_proc_thread_self");
+        symlink("/proc/thread-self", &link_path).unwrap();
+
+        let path =
+            FdBackedPath::open_for_target(&link_path, FdBackedPathFlags::NONE, 1, 1).unwrap();
+        let dest = path.destination().unwrap();
+        assert_eq!(dest, Path::new("/proc/1/task/1"));
+    }
+
+    #[test]
+    fn test_fdbackedpath_resolves_proc_self_for_relative_link() {
+        let tmp = TempDir::new().unwrap();
+        let link_path = tmp.path().join("link_to_proc_relative_self");
+        symlink("/proc/1/../self", &link_path).unwrap();
+
+        let path =
+            FdBackedPath::open_for_target(&link_path, FdBackedPathFlags::NONE, 1, 1).unwrap();
+        let dest = path.destination().unwrap();
+        assert_eq!(dest, Path::new("/proc/1"));
+    }
+
+    #[test]
+    fn test_fdbackedpath_resolves_proc_thread_self_for_relative_link() {
+        let tmp = TempDir::new().unwrap();
+        let link_path = tmp.path().join("link_to_proc_relative_thread_self");
+        symlink("/proc/1/../thread-self", &link_path).unwrap();
+
+        let path =
+            FdBackedPath::open_for_target(&link_path, FdBackedPathFlags::NONE, 1, 1).unwrap();
+        let dest = path.destination().unwrap();
+        assert_eq!(dest, Path::new("/proc/1/task/1"));
+    }
+
+    #[test]
+    fn test_fdbackedpath_resolves_deep_symlink_returns_eloop() {
+        let tmp = TempDir::new().unwrap();
+        let link_path = tmp.path().join("link_to_itself");
+        symlink(&link_path, &link_path).unwrap();
+
+        let res = FdBackedPath::open_for_target(&link_path, FdBackedPathFlags::NONE, 1, 1);
+        assert!(res.is_err());
+        assert_eq!(res.unwrap_err(), nix::Error::ELOOP);
     }
 }

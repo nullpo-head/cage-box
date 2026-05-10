@@ -222,6 +222,27 @@ pub fn get_process_fd_path(pid: u32, fd: RawFd) -> PathBuf {
     PathBuf::from(format!("/proc/{}/fd/{}", pid, fd))
 }
 
+/// Returns the thread group ID (TGID) of the process with the given TID.
+pub fn get_process_tgid(tid: u32) -> std::result::Result<u32, PeekError> {
+    let status_path = format!("/proc/{}/status", tid);
+    let status = std::fs::read_to_string(&status_path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => PeekError::SyscallError(Errno::EINVAL),
+        _ => PeekError::Unexpected(anyhow!(e).context(format!("Reading {} failed", status_path))),
+    })?;
+
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Tgid:") {
+            return rest.trim().parse::<u32>().map_err(|e| {
+                PeekError::Unexpected(anyhow!(e).context("failed to parse Tgid from status"))
+            });
+        }
+    }
+    Err(PeekError::Unexpected(anyhow!(
+        "Tgid entry missing in {}",
+        status_path
+    )))
+}
+
 /// Credentials for a process reported by `/proc/<pid>/status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcessCredentials {

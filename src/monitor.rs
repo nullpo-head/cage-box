@@ -130,9 +130,11 @@ pub fn start_monitoring(notif_fd: OwnedFd, policy: impl Policy + 'static) {
 fn start_monitoring_inner<U: UidGidRAII>(notif_fd: OwnedFd, policy: impl Policy) {
     let memory_warning_shown = Mutex::new(HashSet::<u32>::new());
     monitor_seccomp_notifications(notif_fd.as_fd(), |req| {
+        let tgid = seccomp::get_process_tgid(req.pid).unwrap_or(req.pid);
         let req = ScmpNotifReqContext {
             req,
             notif_fd: notif_fd.as_fd(),
+            tgid,
         };
         trace!("Received seccomp notification: {:?}", req);
 
@@ -263,16 +265,20 @@ impl From<nix::Error> for SyscallError {
     }
 }
 
-fn resolve_path_at(pid: u32, dirfd: u64, pathname_ptr: u64) -> SysResult<FdBackedPath> {
-    resolve_path_at_with_flags(pid, dirfd, pathname_ptr, 0)
+fn resolve_path_at<C: SeccompContext>(
+    context: &C,
+    dirfd: u64,
+    pathname_ptr: u64,
+) -> SysResult<FdBackedPath> {
+    resolve_path_at_with_flags(context, dirfd, pathname_ptr, 0)
 }
 
 // Internal custom AT flags
 /// Do the behavior of "\0" + AT_EMPTY_PATH regardless of pathname_ptr value.
 const FORCE_AT_EMPTY_PATH: c_int = -0x10000 | libc::AT_EMPTY_PATH;
 
-fn resolve_path_at_with_flags(
-    pid: u32,
+fn resolve_path_at_with_flags<C: SeccompContext>(
+    context: &C,
     dirfd: u64,
     pathname_ptr: u64,
     flags: u64,
@@ -287,48 +293,47 @@ fn resolve_path_at_with_flags(
         return Err(SyscallError::Errno(Errno::EOPNOTSUPP));
     }
 
-    let (path, fd_backed_path_flag) = construct_pathbuf(pid, dirfd, pathname_ptr, flags)
+    let (path, fd_backed_path_flag) = construct_pathbuf(context.pid(), dirfd, pathname_ptr, flags)
         .inspect_err(|e| {
             debug!("Failed to construct a path due to {e:?}");
         })?;
-    Ok(FdBackedPath::open(&path, fd_backed_path_flag)?)
+    Ok(FdBackedPath::open_for_target(
+        &path,
+        fd_backed_path_flag,
+        context.tgid(),
+        context.pid(),
+    )?)
 }
 
 /// Opens a parent directory of the requested path for creating a new path there.
 /// Returns a pair of the FdBackedPath of the parent directory and CString of the basename.
 ///
 /// This functon returns EEXIST error if the path already exists.
-///
-/// FIXME: /proc/self is not handled correctly for now. It's solved for the
-/// monitor process instead of the targert process
-fn resolve_parent_at_for_create(
-    pid: u32,
+fn resolve_parent_at_for_create<C: SeccompContext>(
+    context: &C,
     dirfd: u64,
     pathname_ptr: u64,
 ) -> SysResult<(FdBackedPath, CString)> {
-    resolve_parent_at_inner(pid, dirfd, pathname_ptr, true)
+    resolve_parent_at_inner(context, dirfd, pathname_ptr, true)
 }
 
 /// Opens a parent directory of the requested path for creating a new path there.
 /// Returns a pair of the FdBackedPath of the parent directory and CString of the basename.
-///
-/// FIXME: /proc/self is not handled correctly for now. It's solved for the
-/// monitor process instead of the targert process
-fn resolve_parent_at(
-    pid: u32,
+fn resolve_parent_at<C: SeccompContext>(
+    context: &C,
     dirfd: u64,
     pathname_ptr: u64,
 ) -> SysResult<(FdBackedPath, CString)> {
-    resolve_parent_at_inner(pid, dirfd, pathname_ptr, false)
+    resolve_parent_at_inner(context, dirfd, pathname_ptr, false)
 }
 
-fn resolve_parent_at_inner(
-    pid: u32,
+fn resolve_parent_at_inner<C: SeccompContext>(
+    context: &C,
     dirfd: u64,
     pathname_ptr: u64,
     fail_if_exists: bool,
 ) -> SysResult<(FdBackedPath, CString)> {
-    let (pathbuf, _) = construct_pathbuf(pid, dirfd, pathname_ptr, 0)?;
+    let (pathbuf, _) = construct_pathbuf(context.pid(), dirfd, pathname_ptr, 0)?;
     if fail_if_exists && pathbuf.exists() {
         return Err(SyscallError::Errno(Errno::EEXIST));
     }
@@ -338,8 +343,13 @@ fn resolve_parent_at_inner(
         .with_context(|| "basename is empty")?;
 
     let parent = pathbuf.parent().unwrap_or(Path::new("/"));
-    let fd_backed_path = FdBackedPath::open(parent, FdBackedPathFlags::NONE)
-        .with_context(|| "Failed to open the parent as FdBackedPath")?;
+    let fd_backed_path = FdBackedPath::open_for_target(
+        parent,
+        FdBackedPathFlags::NONE,
+        context.tgid(),
+        context.pid(),
+    )
+    .with_context(|| "Failed to open the parent as FdBackedPath")?;
 
     let mut basename_bytes = basename.as_bytes().to_vec();
     if pathbuf.as_os_str().as_bytes().ends_with(b"/") {
@@ -353,8 +363,6 @@ fn resolve_parent_at_inner(
 
 /// Helper to construct a path that the target process refers to. The result path
 /// is constructed using `/proc/<PID>/fd` as the base path.
-/// FIXME: /proc/self is not handled correctly for now. It's solved for the
-/// monitor process instead of the targert process
 fn construct_pathbuf(
     pid: u32,
     dirfd: u64,
@@ -462,6 +470,7 @@ trait SeccompContext {
     fn nr(&self) -> u32;
     fn arg(&self, index: usize) -> u64;
     fn pid(&self) -> u32;
+    fn tgid(&self) -> u32;
     fn validate(&self) -> SysResult<()>;
 }
 
@@ -469,6 +478,7 @@ trait SeccompContext {
 struct ScmpNotifReqContext<'fd> {
     req: ScmpNotifReq,
     notif_fd: BorrowedFd<'fd>,
+    tgid: u32,
 }
 
 impl<'fd> SeccompContext for &ScmpNotifReqContext<'fd> {
@@ -480,6 +490,9 @@ impl<'fd> SeccompContext for &ScmpNotifReqContext<'fd> {
     }
     fn pid(&self) -> u32 {
         self.req.pid
+    }
+    fn tgid(&self) -> u32 {
+        self.tgid
     }
     fn validate(&self) -> SysResult<()> {
         notify_id_valid(self.notif_fd.as_raw_fd(), self.req.id).map_err(|e| {
@@ -582,7 +595,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
         }
         libc::SYS_mkdir => {
             let (new_parent, name) =
-                resolve_parent_at_for_create(req.pid(), libc::AT_FDCWD as u64, req.arg(0))
+                resolve_parent_at_for_create(&req, libc::AT_FDCWD as u64, req.arg(0))
                     .with_context(|| "Failed to resolve parent path for mkdir")?;
 
             if !policy.allows_path(&new_parent, Permissions::WRITE) {
@@ -602,9 +615,8 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             })
         }
         libc::SYS_mkdirat => {
-            let (new_parent, name) =
-                resolve_parent_at_for_create(req.pid(), req.arg(0), req.arg(1))
-                    .with_context(|| "Failed to resolve parent path for mkdirat")?;
+            let (new_parent, name) = resolve_parent_at_for_create(&req, req.arg(0), req.arg(1))
+                .with_context(|| "Failed to resolve parent path for mkdirat")?;
 
             if !policy.allows_path(&new_parent, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
@@ -624,7 +636,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
         }
         libc::SYS_rmdir => {
             let target = resolve_path_at_with_flags(
-                req.pid(),
+                &req,
                 libc::AT_FDCWD as u64,
                 req.arg(0),
                 libc::AT_SYMLINK_NOFOLLOW as u64,
@@ -648,7 +660,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             })
         }
         libc::SYS_utime => {
-            let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
+            let path = resolve_path_at(&req, libc::AT_FDCWD as u64, req.arg(0))?;
             if !policy.allows_path(&path, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
@@ -686,7 +698,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             })
         }
         libc::SYS_utimes => {
-            let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
+            let path = resolve_path_at(&req, libc::AT_FDCWD as u64, req.arg(0))?;
             if !policy.allows_path(&path, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
@@ -729,7 +741,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
         }
         libc::SYS_futimesat => {
             let dirfd = req.arg(0);
-            let path = resolve_path_at(req.pid(), dirfd, req.arg(1))?;
+            let path = resolve_path_at(&req, dirfd, req.arg(1))?;
             if !policy.allows_path(&path, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
@@ -795,7 +807,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
                 flags |= FORCE_AT_EMPTY_PATH;
             }
 
-            let path = resolve_path_at_with_flags(req.pid(), dirfd, pathname_ptr, flags as u64)?;
+            let path = resolve_path_at_with_flags(&req, dirfd, pathname_ptr, flags as u64)?;
             if !policy.allows_path(&path, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
@@ -814,7 +826,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             })
         }
         libc::SYS_chmod => {
-            let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
+            let path = resolve_path_at(&req, libc::AT_FDCWD as u64, req.arg(0))?;
             if !policy.allows_path(&path, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
@@ -833,7 +845,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
         }
         libc::SYS_fchmodat => {
             let dirfd = req.arg(0);
-            let path = resolve_path_at(req.pid(), dirfd, req.arg(1))?;
+            let path = resolve_path_at(&req, dirfd, req.arg(1))?;
             if !policy.allows_path(&path, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
@@ -856,7 +868,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             let dirfd = req.arg(0);
             let mode = req.arg(2) as libc::mode_t;
             let flags = req.arg(3);
-            let path = resolve_path_at_with_flags(req.pid(), dirfd, req.arg(1), flags)?;
+            let path = resolve_path_at_with_flags(&req, dirfd, req.arg(1), flags)?;
 
             if !policy.allows_path(&path, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
@@ -876,7 +888,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             });
         }
         libc::SYS_chown => {
-            let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
+            let path = resolve_path_at(&req, libc::AT_FDCWD as u64, req.arg(0))?;
             if !policy.allows_path(&path, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
@@ -896,7 +908,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
         }
         libc::SYS_lchown => {
             let path = resolve_path_at_with_flags(
-                req.pid(),
+                &req,
                 libc::AT_FDCWD as u64,
                 req.arg(0),
                 libc::AT_SYMLINK_NOFOLLOW as u64,
@@ -920,7 +932,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             Ok(NotifiedSyscallResult::Int(0))
         }
         libc::SYS_fchownat => {
-            let path = resolve_path_at_with_flags(req.pid(), req.arg(0), req.arg(1), req.arg(4))?;
+            let path = resolve_path_at_with_flags(&req, req.arg(0), req.arg(1), req.arg(4))?;
             if !policy.allows_path(&path, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
@@ -939,7 +951,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             Ok(NotifiedSyscallResult::Int(0))
         }
         libc::SYS_access => {
-            let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
+            let path = resolve_path_at(&req, libc::AT_FDCWD as u64, req.arg(0))?;
             if !policy.allows_path(&path, Permissions::empty()) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
@@ -962,7 +974,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
         }
         libc::SYS_faccessat => {
             let dirfd = req.arg(0);
-            let path = resolve_path_at(req.pid(), dirfd, req.arg(1))?;
+            let path = resolve_path_at(&req, dirfd, req.arg(1))?;
             if !policy.allows_path(&path, Permissions::empty()) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
@@ -996,7 +1008,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             if contains_all_bits(flags, libc::AT_EACCESS as u64) {
                 return Err(SyscallError::Errno(Errno::EOPNOTSUPP));
             }
-            let path = resolve_path_at_with_flags(req.pid(), dirfd, pathname, flags)?;
+            let path = resolve_path_at_with_flags(&req, dirfd, pathname, flags)?;
             if !policy.allows_path(&path, Permissions::empty()) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
@@ -1016,7 +1028,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             Ok(NotifiedSyscallResult::Int(0))
         }
         libc::SYS_truncate => {
-            let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
+            let path = resolve_path_at(&req, libc::AT_FDCWD as u64, req.arg(0))?;
             if !policy.allows_path(&path, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
@@ -1034,7 +1046,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             Ok(NotifiedSyscallResult::Int(0))
         }
         libc::SYS_setxattr => {
-            let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
+            let path = resolve_path_at(&req, libc::AT_FDCWD as u64, req.arg(0))?;
             if !policy.allows_path(&path, Permissions::WRITE) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
@@ -1076,7 +1088,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             return Err(SyscallError::Errno(Errno::EOPNOTSUPP));
         }
         libc::SYS_stat => {
-            let path = resolve_path_at(req.pid(), libc::AT_FDCWD as u64, req.arg(0))?;
+            let path = resolve_path_at(&req, libc::AT_FDCWD as u64, req.arg(0))?;
             if !policy.allows_path(&path, Permissions::empty()) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
@@ -1109,7 +1121,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
                 return Err(SyscallError::Errno(Errno::EFAULT));
             }
 
-            let path = resolve_path_at_with_flags(req.pid(), dirfd, pathname, flags)?;
+            let path = resolve_path_at_with_flags(&req, dirfd, pathname, flags)?;
             if !policy.allows_path(&path, Permissions::empty()) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
@@ -1129,7 +1141,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
         }
         libc::SYS_unlink => {
             let target = resolve_path_at_with_flags(
-                req.pid(),
+                &req,
                 libc::AT_FDCWD as u64,
                 req.arg(0),
                 libc::AT_SYMLINK_NOFOLLOW as u64,
@@ -1162,7 +1174,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             }
 
             let target = resolve_path_at_with_flags(
-                req.pid(),
+                &req,
                 dirfd,
                 pathname_ptr,
                 libc::AT_SYMLINK_NOFOLLOW as u64,
@@ -1278,10 +1290,9 @@ fn handle_link<C: SeccompContext, Ugid: UidGidRAII>(
         0
     } | (flags & libc::AT_EMPTY_PATH);
 
-    let old_path =
-        resolve_path_at_with_flags(req.pid(), olddirfd, oldpath_ptr, resolve_flags as u64)?;
+    let old_path = resolve_path_at_with_flags(&req, olddirfd, oldpath_ptr, resolve_flags as u64)?;
 
-    let (new_parent, name) = resolve_parent_at_for_create(req.pid(), newdirfd, newpath_ptr)?;
+    let (new_parent, name) = resolve_parent_at_for_create(&req, newdirfd, newpath_ptr)?;
 
     if !policy.allows_path(&old_path, Permissions::READ) {
         return Err(SyscallError::Errno(Errno::EPERM));
@@ -1321,7 +1332,7 @@ fn handle_symlink<C: SeccompContext, Ugid: UidGidRAII>(
     let target_bytes = copy_process_string(req.pid(), target_ptr)?;
     let target = CString::new(target_bytes).map_err(|_| SyscallError::Errno(Errno::EINVAL))?;
 
-    let (new_parent, name) = resolve_parent_at_for_create(req.pid(), dirfd, pathname_ptr)
+    let (new_parent, name) = resolve_parent_at_for_create(&req, dirfd, pathname_ptr)
         .with_context(|| "Failed to resolve parent path for symlink/symlinkat")?;
 
     if !policy.allows_path(&new_parent, Permissions::WRITE) {
@@ -1349,7 +1360,7 @@ fn handle_mknod<C: SeccompContext, Ugid: UidGidRAII>(
     mode: libc::mode_t,
     dev: libc::dev_t,
 ) -> SysResult<NotifiedSyscallResult> {
-    let (new_parent, name) = resolve_parent_at_for_create(req.pid(), dirfd, pathname_ptr)
+    let (new_parent, name) = resolve_parent_at_for_create(&req, dirfd, pathname_ptr)
         .with_context(|| "Failed to resolve parent path for mknod/mknodat")?;
 
     if !policy.allows_path(&new_parent, Permissions::WRITE) {
@@ -1458,7 +1469,7 @@ fn open_existing_path<C: SeccompContext, Ugid: UidGidRAII>(
     oflags: nix::fcntl::OFlag,
     mode: nix::sys::stat::Mode,
 ) -> Result<OwnedFd, SyscallError> {
-    let path = resolve_path_at_with_flags(req.pid(), dirfd, pathname_ptr, resolution_flag as u64);
+    let path = resolve_path_at_with_flags(req, dirfd, pathname_ptr, resolution_flag as u64);
 
     let path = path.with_context(|| format!("Failed to resolve path"))?;
 
@@ -1493,7 +1504,7 @@ fn create_path<C: SeccompContext, Ugid: UidGidRAII>(
     oflags: nix::fcntl::OFlag,
     mode: nix::sys::stat::Mode,
 ) -> Result<OwnedFd, SyscallError> {
-    let (new_parent, name) = resolve_parent_at_for_create(req.pid(), dirfd, pathname_ptr)
+    let (new_parent, name) = resolve_parent_at_for_create(req, dirfd, pathname_ptr)
         .with_context(|| "Failed to resolve parent path for creating a file")?;
 
     if !policy.allows_path(&new_parent, Permissions::WRITE) {
@@ -1526,7 +1537,7 @@ fn handle_rename<C: SeccompContext, Ugid: UidGidRAII>(
     newpath_ptr: u64,
 ) -> SysResult<NotifiedSyscallResult> {
     let old_target = resolve_path_at_with_flags(
-        req.pid(),
+        &req,
         olddirfd,
         oldpath_ptr,
         libc::AT_SYMLINK_NOFOLLOW as u64,
@@ -1537,7 +1548,7 @@ fn handle_rename<C: SeccompContext, Ugid: UidGidRAII>(
         return Err(SyscallError::Errno(Errno::EPERM));
     }
 
-    let (new_parent, new_basename_cstring) = resolve_parent_at(req.pid(), newdirfd, newpath_ptr)?;
+    let (new_parent, new_basename_cstring) = resolve_parent_at(&req, newdirfd, newpath_ptr)?;
 
     if !policy.allows_path(&new_parent, Permissions::WRITE) {
         return Err(SyscallError::Errno(Errno::EPERM));
@@ -1608,6 +1619,7 @@ mod tests {
     #[derive(Debug, Clone)]
     struct FakeSeccompReq {
         pid: u32,
+        tgid: u32,
         args: Vec<u64>,
         syscall_nr: i32,
         validate_ok: bool,
@@ -1647,6 +1659,7 @@ mod tests {
         fn new(syscall_nr: i32) -> Self {
             Self {
                 pid: nix::unistd::getpid().as_raw() as u32,
+                tgid: nix::unistd::getpid().as_raw() as u32,
                 syscall_nr,
                 args: vec![],
                 validate_ok: true,
@@ -1673,6 +1686,9 @@ mod tests {
         }
         fn pid(&self) -> u32 {
             self.pid
+        }
+        fn tgid(&self) -> u32 {
+            self.tgid
         }
         fn validate(&self) -> SysResult<()> {
             if self.validate_ok {

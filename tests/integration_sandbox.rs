@@ -306,3 +306,71 @@ fn integration_seccomp_openat_cat() {
         assert_eq!(stdout, EXPECTED_CONTENT, "expected file contents");
     });
 }
+
+#[test]
+fn integration_proc_self_comm() {
+    run_with_timeout(Duration::from_secs(3), || {
+        let bin = bin_path();
+
+        let out = Command::new(&bin)
+            .args(&[
+                "--allow-path",
+                "%system_bins@rx",
+                "--allow-path",
+                "%system_libs@r",
+                "--allow-path",
+                "/proc@r",
+                "--",
+                "/bin/cat",
+                "/proc/self/comm",
+            ])
+            .output()
+            .expect("failed to run cage-box");
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "expected success for /proc/self/comm, got stderr: {}",
+            stderr
+        );
+        assert_eq!(
+            "cat\n".as_bytes(),
+            &out.stdout,
+            "expected binary output from /proc/self/comm"
+        );
+    });
+}
+
+#[test]
+fn integration_proc_thread_self_comm() {
+    run_with_timeout(Duration::from_secs(3), || {
+        let bin = bin_path();
+
+        let out = Command::new(&bin)
+            .args(&[
+                "--allow-path",
+                "%system_bins@rx",
+                "--allow-path",
+                "%system_libs@r",
+                "--allow-path",
+                "/proc@r",
+                "--",
+                "/bin/cat",
+                "/proc/thread-self/comm",
+            ])
+            .output()
+            .expect("failed to run cage-box");
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "expected success for /proc/thread-self/comm, got stderr: {}",
+            stderr
+        );
+        assert_eq!(
+            "cat\n".as_bytes(),
+            &out.stdout,
+            "expected binary output from /proc/thread-self/comm"
+        );
+    });
+}
