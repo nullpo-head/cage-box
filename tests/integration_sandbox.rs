@@ -14,12 +14,14 @@
  * limitations under the License.
  **/
 use std::fs::File;
-use std::io::Write;
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
 fn run_with_timeout<F: FnOnce() + Send + 'static>(dur: Duration, f: F) {
@@ -33,6 +35,15 @@ fn run_with_timeout<F: FnOnce() + Send + 'static>(dur: Duration, f: F) {
 
 fn bin_path() -> String {
     env!("CARGO_BIN_EXE_cage-box").to_string()
+}
+
+fn read_file(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match file.read(buf) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
 }
 
 #[test]
@@ -69,6 +80,118 @@ fn integration_allow_tempfile_reads() {
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert_eq!(stdout, EXPECTED_CONTENT, "expected file contents");
+    });
+}
+
+#[test]
+fn integration_interactive_prompt_allows_access_under_pty() {
+    run_with_timeout(Duration::from_secs(5), || {
+        let bin = bin_path();
+
+        let dir = tempdir().expect("create tempdir");
+        let file_path = dir.path().join("interactive-secret.txt");
+        let mut f = File::create(&file_path).expect("create file");
+        const EXPECTED_CONTENT: &str = "hello-from-interactive-cage-box";
+        write!(f, "{}", EXPECTED_CONTENT).expect("write file");
+
+        let pty = nix::pty::openpty(None, None).expect("open pty");
+        let slave = File::from(pty.slave);
+
+        let mut command = Command::new(&bin);
+        command
+            .args(&[
+                "--interactive",
+                "--allow-path",
+                "%system_bins@rx",
+                "--allow-path",
+                "%system_libs@r",
+                "--",
+                "/bin/cat",
+                file_path.to_str().unwrap(),
+            ])
+            .stdin(Stdio::from(slave.try_clone().expect("dup pty slave")))
+            .stdout(Stdio::from(slave.try_clone().expect("dup pty slave")))
+            .stderr(Stdio::from(slave.try_clone().expect("dup pty slave")));
+
+        unsafe {
+            command.pre_exec(|| {
+                // SAFETY: setsid and TIOCSCTTY are process-local child setup
+                // operations performed immediately before exec.
+                if libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let mut child = command.spawn().expect("spawn cage-box under pty");
+        drop(slave);
+
+        let mut master = File::from(pty.master);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut transcript = Vec::new();
+        let mut answered = false;
+        let mut buf = [0u8; 4096];
+
+        loop {
+            if let Some(status) = child.try_wait().expect("poll child") {
+                assert!(
+                    status.success(),
+                    "interactive cage-box failed with transcript: {}",
+                    String::from_utf8_lossy(&transcript)
+                );
+                break;
+            }
+
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "interactive test timed out with transcript: {}",
+                    String::from_utf8_lossy(&transcript)
+                );
+            }
+
+            let mut pollfd = libc::pollfd {
+                fd: master.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: poll receives a valid pointer to one pollfd.
+            let poll_result = unsafe { libc::poll(&mut pollfd, 1, 50) };
+            assert!(
+                poll_result >= 0,
+                "poll failed: {}",
+                io::Error::last_os_error()
+            );
+            if poll_result == 0 {
+                continue;
+            }
+
+            match read_file(&mut master, &mut buf) {
+                Ok(0) => continue,
+                Ok(n) => transcript.extend_from_slice(&buf[..n]),
+                Err(e) if e.raw_os_error() == Some(libc::EIO) => continue,
+                Err(e) => panic!("failed to read pty: {e}"),
+            }
+
+            if !answered
+                && String::from_utf8_lossy(&transcript).contains("Cage Box: access requested")
+            {
+                master.write_all(b"6\n").expect("answer interactive prompt");
+                answered = true;
+            }
+        }
+
+        let transcript = String::from_utf8_lossy(&transcript);
+        assert!(answered, "prompt was not shown: {transcript}");
+        assert!(
+            transcript.contains(EXPECTED_CONTENT),
+            "expected cat output in transcript: {transcript}"
+        );
     });
 }
 

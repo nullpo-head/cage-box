@@ -33,13 +33,15 @@ mod rule_language;
 mod rules;
 mod seccomp;
 mod sys_util;
+mod terminal;
 
 use crate::cli::Cli;
-use crate::interactive::{InteractivePolicy, TerminalPrompt};
+use crate::interactive::InteractivePolicy;
 use crate::monitor::{setup_seccomp_filter, start_monitoring};
 use crate::rule_language::{FileRuleExporter, load_rule_file, save_rule_file};
 use crate::rules::{Rule, RuleSet, SystemResolver};
 use crate::sys_util::create_unix_socketpair;
+use crate::terminal::TerminalPromptRuntime;
 
 fn main() -> Result<()> {
     let args = Cli::parse();
@@ -75,9 +77,22 @@ fn main() -> Result<()> {
     let mut command = Command::new(&args.command);
     command.args(&args.args);
 
+    let mut prompt_runtime = if args.interactive {
+        Some(TerminalPromptRuntime::new().with_context(|| "Failed to initialize prompt runtime")?)
+    } else {
+        None
+    };
+
     // SAFETY: We do not have any threads at this point
     let child = match unsafe { unistd::fork().with_context(|| "Failed to fork child process")? } {
         unistd::ForkResult::Child => {
+            if let Some(mut prompt_runtime) = prompt_runtime {
+                if let Err(e) = prompt_runtime.setup_child() {
+                    error!("Failed to setup child pty: {:?}", e);
+                    std::process::exit(1);
+                }
+            }
+
             drop(uxsock_parent);
             let sandbox_result: Result<_> = {
                 landlock::apply(&ruleset).with_context(|| "Failed to apply sandbox rules")?;
@@ -123,11 +138,24 @@ fn main() -> Result<()> {
         .with_context(|| "No notification fd was sent from the child")?;
 
     if args.interactive {
-        let mut policy = InteractivePolicy::new(ruleset.clone(), TerminalPrompt::new());
+        let prompt_runtime = prompt_runtime
+            .take()
+            .with_context(|| "interactive mode did not create a prompt runtime")?;
+        let prompt = prompt_runtime.prompt();
+        let mut policy = InteractivePolicy::new(ruleset.clone(), prompt);
         if let Some(path) = args.output_rule_file {
             policy.set_exporter(FileRuleExporter::new(path));
         }
         start_monitoring(notif_fd, policy);
+
+        let proxy = prompt_runtime
+            .into_proxy(child)
+            .with_context(|| "Failed to initialize terminal proxy")?;
+
+        // Let the child do exec after both the monitor and terminal proxy are ready.
+        uxsock_parent.ping()?;
+        let status = proxy.run().with_context(|| "terminal proxy failed")?;
+        exit_with_status(status);
     } else {
         start_monitoring(notif_fd, ruleset.clone());
     }
@@ -136,6 +164,10 @@ fn main() -> Result<()> {
     uxsock_parent.ping()?;
     let status = waitpid(child, None).with_context(|| "Failed to wait for child process")?;
 
+    exit_with_status(status);
+}
+
+fn exit_with_status(status: WaitStatus) -> ! {
     match status {
         WaitStatus::Exited(_, code) => {
             debug!("Child exited with code {}", code);

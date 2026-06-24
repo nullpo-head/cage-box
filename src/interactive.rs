@@ -17,39 +17,71 @@ use crate::monitor::Policy;
 use crate::rule_language::FileRuleExporter;
 use crate::rules::{FdBackedPath, Permissions, Rule, RuleSet};
 use std::collections::HashSet;
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, mpsc};
 
+/// A user's decision for a requested sandbox access.
 #[derive(Debug, Clone)]
 pub enum Decision {
+    /// Allow the request by adding the contained rule.
     Allow(Rule),
+    /// Deny the request for the contained path and permissions.
     Deny(PathBuf, Permissions),
 }
 
+/// Interface used by interactive policy code to ask for a user decision.
 pub trait UserPrompt: Send + Sync {
+    /// Ask whether `path` should be allowed with `perms`.
     fn ask(&self, path: &Path, perms: Permissions) -> Decision;
 }
 
-pub struct TerminalPrompt {
-    global_decision: Mutex<Option<GlobalDecision>>,
-}
-
+/// A prompt decision that applies to all future access requests.
 #[derive(Debug, Clone, Copy)]
-enum GlobalDecision {
+pub enum GlobalDecision {
+    /// Allow all future access requests.
     AllowAll,
+    /// Deny all future access requests.
     DenyAll,
 }
 
-impl TerminalPrompt {
-    pub fn new() -> Self {
+/// Response sent from a prompt renderer back to the monitor thread.
+pub struct PromptResult {
+    /// Decision to apply to the current request.
+    pub decision: Decision,
+    /// Optional global decision to cache for later requests.
+    pub global_decision: Option<GlobalDecision>,
+}
+
+/// Request sent from the monitor thread to the prompt renderer.
+pub struct PromptRequest {
+    /// Path whose access needs a decision.
+    pub path: PathBuf,
+    /// Permissions requested for `path`.
+    pub perms: Permissions,
+    /// Channel used to return the prompt result.
+    pub response_tx: mpsc::Sender<PromptResult>,
+}
+
+/// UserPrompt implementation that delegates prompt rendering to another thread.
+pub struct ProxyPrompt {
+    request_tx: mpsc::Sender<PromptRequest>,
+    global_decision: Arc<Mutex<Option<GlobalDecision>>>,
+}
+
+impl ProxyPrompt {
+    /// Create a prompt handle backed by a request channel.
+    pub fn new(
+        request_tx: mpsc::Sender<PromptRequest>,
+        global_decision: Arc<Mutex<Option<GlobalDecision>>>,
+    ) -> Self {
         Self {
-            global_decision: Mutex::new(None),
+            request_tx,
+            global_decision,
         }
     }
 }
 
-impl UserPrompt for TerminalPrompt {
+impl UserPrompt for ProxyPrompt {
     fn ask(&self, path: &Path, perms: Permissions) -> Decision {
         {
             let global = self.global_decision.lock().unwrap();
@@ -64,78 +96,25 @@ impl UserPrompt for TerminalPrompt {
             }
         }
 
-        let path_type = if path.is_dir() {
-            "Directory"
-        } else if path.exists() {
-            "File"
-        } else {
-            "New File"
+        let (response_tx, response_rx) = mpsc::channel();
+        let request = PromptRequest {
+            path: path.to_path_buf(),
+            perms,
+            response_tx,
         };
 
-        println!(
-            "Cage Box: Access requested for {:?} ({}, {:?}).",
-            path, path_type, perms
-        );
-        println!("Select action:");
-        println!("1. [a]llow this path (with requested permissions)");
-        println!("2. allow all permissions for this path");
-        println!("3. allow [p]arent directory (with requested permissions)");
-        println!("4. [d]eny this access");
-        println!("5. deny all permissions for this path");
-        println!("6. allow all future accesses");
-        println!("7. deny all future accesses");
+        if self.request_tx.send(request).is_err() {
+            return Decision::Deny(path.to_path_buf(), perms);
+        }
 
-        loop {
-            print!("> ");
-            io::stdout().flush().unwrap();
-
-            let mut input = String::new();
-            match io::stdin().read_line(&mut input) {
-                Ok(0) | Err(_) => {
-                    // EOF or an error, default to deny for safety
-                    return Decision::Deny(path.to_path_buf(), perms);
+        match response_rx.recv() {
+            Ok(result) => {
+                if let Some(global_decision) = result.global_decision {
+                    *self.global_decision.lock().unwrap() = Some(global_decision);
                 }
-                Ok(_) => {}
+                result.decision
             }
-
-            let input_trim = input.trim();
-            if input_trim.is_empty() {
-                continue;
-            }
-
-            match input_trim {
-                "1" | "a" => {
-                    return Decision::Allow(Rule::Allow(perms, path.to_path_buf()));
-                }
-                "2" => {
-                    return Decision::Allow(Rule::Allow(Permissions::all(), path.to_path_buf()));
-                }
-                "3" | "p" => {
-                    if let Some(parent) = path.parent() {
-                        return Decision::Allow(Rule::Allow(perms, parent.to_path_buf()));
-                    } else {
-                        println!("No parent directory.");
-                        continue;
-                    }
-                }
-                "4" | "d" => {
-                    return Decision::Deny(path.to_path_buf(), perms);
-                }
-                "5" => {
-                    return Decision::Deny(path.to_path_buf(), Permissions::all());
-                }
-                "6" => {
-                    *self.global_decision.lock().unwrap() = Some(GlobalDecision::AllowAll);
-                    return Decision::Allow(Rule::Allow(Permissions::all(), path.to_path_buf()));
-                }
-                "7" => {
-                    *self.global_decision.lock().unwrap() = Some(GlobalDecision::DenyAll);
-                    return Decision::Deny(path.to_path_buf(), Permissions::all());
-                }
-                _ => {
-                    println!("Invalid input. Please try again.");
-                }
-            }
+            Err(_) => Decision::Deny(path.to_path_buf(), perms),
         }
     }
 }
@@ -145,6 +124,7 @@ struct InteractiveState {
     denied_cache: HashSet<(PathBuf, Permissions)>,
 }
 
+/// Interactive sandbox policy that combines static rules with prompt decisions.
 pub struct InteractivePolicy<P> {
     base_rules: RuleSet,
     state: Mutex<InteractiveState>,
@@ -153,6 +133,7 @@ pub struct InteractivePolicy<P> {
 }
 
 impl<P: UserPrompt> InteractivePolicy<P> {
+    /// Create a policy with immutable base rules and a prompt implementation.
     pub fn new(base_rules: RuleSet, prompt: P) -> Self {
         Self {
             base_rules,
@@ -169,6 +150,7 @@ impl<P: UserPrompt> InteractivePolicy<P> {
         }
     }
 
+    /// Configure a file exporter for rules accepted during interactive prompts.
     pub fn set_exporter(&mut self, exporter: FileRuleExporter) {
         self.exporter = Some(exporter);
     }
