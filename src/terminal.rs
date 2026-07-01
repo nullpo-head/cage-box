@@ -388,7 +388,8 @@ impl TerminalProxy {
         self.tty.set_prompt_mode()?;
         self.tty.flush_input()?;
 
-        let result = self.ask_prompt(&request);
+        let prompt_view = PromptView::new(&request, self.tty.supports_color());
+        let result = prompt_view.ask(&mut self.tty);
         let _ = request.response_tx.send(result);
 
         if self.sanitizer.bracketed_paste_enabled() {
@@ -438,100 +439,6 @@ impl TerminalProxy {
         Ok(())
     }
 
-    fn ask_prompt(&mut self, request: &PromptRequest) -> PromptResult {
-        let path_kind = if request.path.is_dir() {
-            "Directory"
-        } else if request.path.exists() {
-            "File"
-        } else {
-            "New File"
-        };
-        let path = safe_path(&request.path);
-
-        let prompt = format!(
-            "\x1b[0m\x1b[?2004l\x1b[?25h\r\n\r\
-Cage Box: access requested for {path} ({path_kind}, {:?}).\r\n\
-1. [a]llow this path with requested permissions\r\n\
-2. allow all permissions for this path\r\n\
-3. allow [p]arent directory with requested permissions\r\n\
-4. [d]eny this access\r\n\
-5. deny all permissions for this path\r\n\
-6. allow all future accesses\r\n\
-7. deny all future accesses\r\n",
-            request.perms
-        );
-        if self.tty.write_all(prompt.as_bytes()).is_err() {
-            return deny_result(request);
-        }
-
-        loop {
-            if self.tty.write_all(b"> ").is_err() {
-                return deny_result(request);
-            }
-
-            let input = match self.tty.read_line() {
-                Ok(Some(input)) => input,
-                Ok(None) | Err(_) => return deny_result(request),
-            };
-
-            match input.trim() {
-                "" => continue,
-                "1" | "a" => {
-                    return PromptResult {
-                        decision: Decision::Allow(Rule::Allow(request.perms, request.path.clone())),
-                        global_decision: None,
-                    };
-                }
-                "2" => {
-                    return PromptResult {
-                        decision: Decision::Allow(Rule::Allow(
-                            Permissions::all(),
-                            request.path.clone(),
-                        )),
-                        global_decision: None,
-                    };
-                }
-                "3" | "p" => {
-                    if let Some(parent) = request.path.parent() {
-                        return PromptResult {
-                            decision: Decision::Allow(Rule::Allow(
-                                request.perms,
-                                parent.to_path_buf(),
-                            )),
-                            global_decision: None,
-                        };
-                    }
-                    let _ = self.tty.write_all(b"No parent directory.\r\n");
-                }
-                "4" | "d" => return deny_result(request),
-                "5" => {
-                    return PromptResult {
-                        decision: Decision::Deny(request.path.clone(), Permissions::all()),
-                        global_decision: None,
-                    };
-                }
-                "6" => {
-                    return PromptResult {
-                        decision: Decision::Allow(Rule::Allow(
-                            Permissions::all(),
-                            request.path.clone(),
-                        )),
-                        global_decision: Some(GlobalDecision::AllowAll),
-                    };
-                }
-                "7" => {
-                    return PromptResult {
-                        decision: Decision::Deny(request.path.clone(), Permissions::all()),
-                        global_decision: Some(GlobalDecision::DenyAll),
-                    };
-                }
-                _ => {
-                    let _ = self.tty.write_all(b"Invalid input. Please try again.\r\n");
-                }
-            }
-        }
-    }
-
     fn copy_window_size_to_pty(&self) {
         let mut ws = libc::winsize {
             ws_row: 0,
@@ -559,9 +466,165 @@ fn deny_result(request: &PromptRequest) -> PromptResult {
     }
 }
 
+struct PromptView<'a> {
+    request: &'a PromptRequest,
+    path: String,
+    path_kind: &'static str,
+    color: bool,
+}
+
+impl<'a> PromptView<'a> {
+    fn new(request: &'a PromptRequest, color: bool) -> Self {
+        let path_kind = if request.path.is_dir() {
+            "Directory"
+        } else if request.path.exists() {
+            "File"
+        } else {
+            "New File"
+        };
+        let path = safe_path(&request.path);
+        Self {
+            request,
+            path,
+            path_kind,
+            color,
+        }
+    }
+
+    fn ask(&self, tty: &mut Tty) -> PromptResult {
+        if tty.write_all(self.body().as_bytes()).is_err() {
+            return deny_result(self.request);
+        }
+
+        loop {
+            if tty.write_all(self.input_prefix().as_bytes()).is_err() {
+                return deny_result(self.request);
+            }
+
+            let input = match tty.read_line() {
+                Ok(Some(input)) => input,
+                Ok(None) | Err(_) => return deny_result(self.request),
+            };
+
+            match input.trim() {
+                "" => continue,
+                "1" | "a" => {
+                    return PromptResult {
+                        decision: Decision::Allow(Rule::Allow(
+                            self.request.perms,
+                            self.request.path.clone(),
+                        )),
+                        global_decision: None,
+                    };
+                }
+                "2" => {
+                    return PromptResult {
+                        decision: Decision::Allow(Rule::Allow(
+                            Permissions::all(),
+                            self.request.path.clone(),
+                        )),
+                        global_decision: None,
+                    };
+                }
+                "3" | "p" => {
+                    if let Some(parent) = self.request.path.parent() {
+                        return PromptResult {
+                            decision: Decision::Allow(Rule::Allow(
+                                self.request.perms,
+                                parent.to_path_buf(),
+                            )),
+                            global_decision: None,
+                        };
+                    }
+                    let _ = tty.write_all(self.message("No parent directory.").as_bytes());
+                }
+                "4" | "d" => return deny_result(self.request),
+                "5" => {
+                    return PromptResult {
+                        decision: Decision::Deny(self.request.path.clone(), Permissions::all()),
+                        global_decision: None,
+                    };
+                }
+                "6" => {
+                    return PromptResult {
+                        decision: Decision::Allow(Rule::Allow(
+                            Permissions::all(),
+                            self.request.path.clone(),
+                        )),
+                        global_decision: Some(GlobalDecision::AllowAll),
+                    };
+                }
+                "7" => {
+                    return PromptResult {
+                        decision: Decision::Deny(self.request.path.clone(), Permissions::all()),
+                        global_decision: Some(GlobalDecision::DenyAll),
+                    };
+                }
+                _ => {
+                    let _ =
+                        tty.write_all(self.message("Invalid input. Please try again.").as_bytes());
+                }
+            }
+        }
+    }
+
+    fn body(&self) -> String {
+        const RESET_STYLE: &str = "\x1b[0m";
+        const DISABLE_BRACKETED_PASTE: &str = "\x1b[?2004l";
+        const SHOW_CURSOR: &str = "\x1b[?25h";
+
+        format!(
+            "{RESET_STYLE}{DISABLE_BRACKETED_PASTE}{SHOW_CURSOR}\r\n\r\
+{top}\r\n\
+{line}Cage Box: access requested for {path} ({path_kind}, {perms:?}).\r\n\
+{line}1. [a]llow this path with requested permissions\r\n\
+{line}2. allow all permissions for this path\r\n\
+{line}3. allow [p]arent directory with requested permissions\r\n\
+{line}4. [d]eny this access\r\n\
+{line}5. deny all permissions for this path\r\n\
+{line}6. allow all future accesses\r\n\
+{line}7. deny all future accesses\r\n\
+{line}\r\n",
+            top = self.top_border(),
+            line = self.line_prefix(),
+            path = self.path,
+            path_kind = self.path_kind,
+            perms = self.request.perms,
+        )
+    }
+
+    fn input_prefix(&self) -> String {
+        format!("{}> ", self.line_prefix())
+    }
+
+    fn message(&self, message: &str) -> String {
+        format!("{}{message}\r\n", self.line_prefix())
+    }
+
+    fn top_border(&self) -> String {
+        self.border_text("╔═< Cage Box >══════")
+    }
+
+    fn line_prefix(&self) -> String {
+        self.border_text("║ ")
+    }
+
+    fn border_text(&self, text: &str) -> String {
+        const RESET_STYLE: &str = "\x1b[0m";
+        const PROMPT_BORDER_COLOR: &str = "\x1b[1;36m";
+
+        if self.color {
+            format!("{PROMPT_BORDER_COLOR}{text}{RESET_STYLE}")
+        } else {
+            text.to_string()
+        }
+    }
+}
+
 struct Tty {
     file: File,
     saved_termios: libc::termios,
+    supports_color: bool,
 }
 
 impl Tty {
@@ -579,6 +642,7 @@ impl Tty {
         Ok(Self {
             file,
             saved_termios,
+            supports_color: terminal_supports_color(),
         })
     }
 
@@ -592,6 +656,10 @@ impl Tty {
 
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
         self.file.write_all(buf)
+    }
+
+    fn supports_color(&self) -> bool {
+        self.supports_color
     }
 
     fn read_line(&mut self) -> io::Result<Option<String>> {
@@ -645,6 +713,16 @@ impl Tty {
             return Err(io::Error::last_os_error()).context("failed to set tty termios");
         }
         Ok(())
+    }
+}
+
+fn terminal_supports_color() -> bool {
+    if std::env::var_os("NO_COLOR").is_some() {
+        return false;
+    }
+    match std::env::var("TERM") {
+        Ok(term) => !term.is_empty() && term != "dumb",
+        Err(_) => false,
     }
 }
 
