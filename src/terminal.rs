@@ -271,6 +271,7 @@ pub struct TerminalProxy {
     child: Pid,
     prompt_rx: mpsc::Receiver<PromptRequest>,
     sanitizer: TerminalSanitizer,
+    prompt_view: PromptView,
 }
 
 impl TerminalProxy {
@@ -280,12 +281,15 @@ impl TerminalProxy {
         child: Pid,
         prompt_rx: mpsc::Receiver<PromptRequest>,
     ) -> Result<Self> {
+        let tty = Tty::open()?;
+        let prompt_view = PromptView::new(tty.supports_color())?;
         Ok(Self {
-            tty: Tty::open()?,
+            tty,
             pty_master: File::from(pty_master),
             child,
             prompt_rx,
             sanitizer: TerminalSanitizer::new(),
+            prompt_view,
         })
     }
 
@@ -295,6 +299,7 @@ impl TerminalProxy {
             .set_raw()
             .context("failed to set terminal raw mode")?;
         self.copy_window_size_to_pty();
+        self.show_session_seal()?;
 
         let mut child_status = None;
         let mut buf = [0u8; BUF_SIZE];
@@ -388,8 +393,7 @@ impl TerminalProxy {
         self.tty.set_prompt_mode()?;
         self.tty.flush_input()?;
 
-        let prompt_view = PromptView::new(&request, self.tty.supports_color());
-        let result = prompt_view.ask(&mut self.tty);
+        let result = self.prompt_view.ask(&mut self.tty, &request);
         let _ = request.response_tx.send(result);
 
         if self.sanitizer.bracketed_paste_enabled() {
@@ -459,6 +463,12 @@ impl TerminalProxy {
         waitpid(self.child, None).context("failed to wait for child after tty close")
     }
 
+    fn show_session_seal(&mut self) -> Result<()> {
+        self.tty
+            .write_all(self.prompt_view.startup_notice().as_bytes())
+            .context("failed to show prompt seal")
+    }
+
     fn signal_target_tui_redraw(&self) {
         let mut foreground_pgrp: libc::pid_t = 0;
         // SAFETY: ioctl(TIOCGPGRP) writes one pid_t into the valid local
@@ -488,54 +498,39 @@ fn deny_result(request: &PromptRequest) -> PromptResult {
     }
 }
 
-struct PromptView<'a> {
-    request: &'a PromptRequest,
-    path: String,
-    path_kind: &'static str,
+struct PromptView {
+    seal: String,
     color: bool,
 }
 
-impl<'a> PromptView<'a> {
-    fn new(request: &'a PromptRequest, color: bool) -> Self {
-        let path_kind = if request.path.is_dir() {
-            "Directory"
-        } else if request.path.exists() {
-            "File"
-        } else {
-            "New File"
-        };
-        let path = safe_path(&request.path);
-        Self {
-            request,
-            path,
-            path_kind,
+impl PromptView {
+    fn new(color: bool) -> Result<Self> {
+        Ok(Self {
+            seal: generate_prompt_seal().context("failed to generate prompt seal")?,
             color,
-        }
+        })
     }
 
-    fn ask(&self, tty: &mut Tty) -> PromptResult {
-        if tty.write_all(self.body().as_bytes()).is_err() {
-            return deny_result(self.request);
+    fn ask(&self, tty: &mut Tty, request: &PromptRequest) -> PromptResult {
+        if tty.write_all(self.body(request).as_bytes()).is_err() {
+            return deny_result(request);
         }
 
         loop {
             if tty.write_all(self.input_prefix().as_bytes()).is_err() {
-                return deny_result(self.request);
+                return deny_result(request);
             }
 
             let input = match tty.read_line() {
                 Ok(Some(input)) => input,
-                Ok(None) | Err(_) => return deny_result(self.request),
+                Ok(None) | Err(_) => return deny_result(request),
             };
 
             match input.trim() {
                 "" => continue,
                 "1" | "a" => {
                     return PromptResult {
-                        decision: Decision::Allow(Rule::Allow(
-                            self.request.perms,
-                            self.request.path.clone(),
-                        )),
+                        decision: Decision::Allow(Rule::Allow(request.perms, request.path.clone())),
                         global_decision: None,
                     };
                 }
@@ -543,16 +538,16 @@ impl<'a> PromptView<'a> {
                     return PromptResult {
                         decision: Decision::Allow(Rule::Allow(
                             Permissions::all(),
-                            self.request.path.clone(),
+                            request.path.clone(),
                         )),
                         global_decision: None,
                     };
                 }
                 "3" | "p" => {
-                    if let Some(parent) = self.request.path.parent() {
+                    if let Some(parent) = request.path.parent() {
                         return PromptResult {
                             decision: Decision::Allow(Rule::Allow(
-                                self.request.perms,
+                                request.perms,
                                 parent.to_path_buf(),
                             )),
                             global_decision: None,
@@ -560,10 +555,10 @@ impl<'a> PromptView<'a> {
                     }
                     let _ = tty.write_all(self.message("No parent directory.").as_bytes());
                 }
-                "4" | "d" => return deny_result(self.request),
+                "4" | "d" => return deny_result(request),
                 "5" => {
                     return PromptResult {
-                        decision: Decision::Deny(self.request.path.clone(), Permissions::all()),
+                        decision: Decision::Deny(request.path.clone(), Permissions::all()),
                         global_decision: None,
                     };
                 }
@@ -571,14 +566,14 @@ impl<'a> PromptView<'a> {
                     return PromptResult {
                         decision: Decision::Allow(Rule::Allow(
                             Permissions::all(),
-                            self.request.path.clone(),
+                            request.path.clone(),
                         )),
                         global_decision: Some(GlobalDecision::AllowAll),
                     };
                 }
                 "7" => {
                     return PromptResult {
-                        decision: Decision::Deny(self.request.path.clone(), Permissions::all()),
+                        decision: Decision::Deny(request.path.clone(), Permissions::all()),
                         global_decision: Some(GlobalDecision::DenyAll),
                     };
                 }
@@ -590,10 +585,29 @@ impl<'a> PromptView<'a> {
         }
     }
 
-    fn body(&self) -> String {
+    fn startup_notice(&self) -> String {
+        const RESET_STYLE: &str = "\x1b[0m";
+
+        format!(
+            "{RESET_STYLE}\r\n{}Cage Box prompt seal for this session: < {} >\r\n",
+            self.line_prefix(),
+            self.seal
+        )
+    }
+
+    fn body(&self, request: &PromptRequest) -> String {
         const RESET_STYLE: &str = "\x1b[0m";
         const DISABLE_BRACKETED_PASTE: &str = "\x1b[?2004l";
         const SHOW_CURSOR: &str = "\x1b[?25h";
+
+        let path_kind = if request.path.is_dir() {
+            "Directory"
+        } else if request.path.exists() {
+            "File"
+        } else {
+            "New File"
+        };
+        let path = safe_path(&request.path);
 
         format!(
             "{RESET_STYLE}{DISABLE_BRACKETED_PASTE}{SHOW_CURSOR}\r\n\r\
@@ -609,9 +623,9 @@ impl<'a> PromptView<'a> {
 {line}\r\n",
             top = self.top_border(),
             line = self.line_prefix(),
-            path = self.path,
-            path_kind = self.path_kind,
-            perms = self.request.perms,
+            path = path,
+            path_kind = path_kind,
+            perms = request.perms,
         )
     }
 
@@ -624,7 +638,7 @@ impl<'a> PromptView<'a> {
     }
 
     fn top_border(&self) -> String {
-        self.border_text("╔═< Cage Box >══════")
+        self.border_text(&format!("╔═< Cage Box >══< {} >══", self.seal))
     }
 
     fn line_prefix(&self) -> String {
@@ -641,6 +655,32 @@ impl<'a> PromptView<'a> {
             text.to_string()
         }
     }
+}
+
+fn generate_prompt_seal() -> Result<String> {
+    const PROMPT_SEAL_EMOJIS: &[&str] = &[
+        "👏", "😁", "⛷️", "🔐", "🧭", "🎲", "🛡️", "🧩", "⚙️", "🎯", "🚦", "🌈", "⭐", "🍀", "🔥",
+        "💎", "🎵", "🎨", "🚀", "🌙", "☀️", "🌊", "⚡", "💡", "🔔", "🪄", "🧱", "🧪", "📌", "📎",
+        "✏️", "🔧", "🪁", "🏁", "🎹", "🎺", "🎸", "🥁", "🎧", "📚", "🧮", "🔭", "🔬", "🧲", "🧯",
+        "🗝️", "🏆", "🎮", "🕹️", "🧵", "🪡", "🪙", "💿", "📀", "💾", "🧰", "🛠️", "⏱️", "⌛", "🧊",
+        "🌋", "🗻", "🪐", "✨",
+    ];
+
+    let mut random = [0u8; 24];
+    File::open("/dev/urandom")
+        .context("failed to open /dev/urandom")?
+        .read_exact(&mut random)
+        .context("failed to read /dev/urandom")?;
+
+    let mut seal = String::new();
+    for chunk in random.chunks_exact(8).take(3) {
+        let mut value = 0u64;
+        for byte in chunk {
+            value = (value << 8) | u64::from(*byte);
+        }
+        seal.push_str(PROMPT_SEAL_EMOJIS[value as usize % PROMPT_SEAL_EMOJIS.len()]);
+    }
+    Ok(seal)
 }
 
 struct Tty {
