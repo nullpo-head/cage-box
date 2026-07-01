@@ -399,6 +399,7 @@ impl TerminalProxy {
             self.tty.write_all(ENABLE_BRACKETED_PASTE)?;
         }
         self.tty.set_raw()?;
+        self.signal_target_tui_redraw();
         Ok(())
     }
 
@@ -456,6 +457,27 @@ impl TerminalProxy {
     fn terminate_child_on_tty_close(&self) -> Result<WaitStatus> {
         let _ = kill(Pid::from_raw(-self.child.as_raw()), Signal::SIGHUP);
         waitpid(self.child, None).context("failed to wait for child after tty close")
+    }
+
+    fn signal_target_tui_redraw(&self) {
+        let mut foreground_pgrp: libc::pid_t = 0;
+        // SAFETY: ioctl(TIOCGPGRP) writes one pid_t into the valid local
+        // pointer. The fd is the open pty master owned by this proxy.
+        if unsafe {
+            libc::ioctl(
+                self.pty_master.as_raw_fd(),
+                libc::TIOCGPGRP,
+                &mut foreground_pgrp,
+            )
+        } != 0
+        {
+            debug!("failed to read pty foreground process group for SIGWINCH");
+            return;
+        }
+
+        if foreground_pgrp > 0 {
+            let _ = kill(Pid::from_raw(-foreground_pgrp), Signal::SIGWINCH);
+        }
     }
 }
 
