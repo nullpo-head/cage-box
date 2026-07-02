@@ -26,13 +26,19 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{
+    Arc, Mutex,
+    mpsc::{self, RecvTimeoutError},
+};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// Bytes read at a time while proxying terminal data.
 const BUF_SIZE: usize = 8192;
 /// Maximum time to wait for a partially emitted escape sequence before a prompt.
 const PROMPT_ESCAPE_TIMEOUT: Duration = Duration::from_millis(40);
+/// Delay before asking the target TUI to redraw after a Cage Box prompt.
+const SIGWINCH_DEBOUNCE_DELAY: Duration = Duration::from_millis(10);
 /// Poll timeout for the proxy loop, in milliseconds.
 const POLL_TIMEOUT_MS: i32 = 50;
 /// Maximum bytes accepted in one CSI sequence before discarding it.
@@ -272,6 +278,7 @@ pub struct TerminalProxy {
     prompt_rx: mpsc::Receiver<PromptRequest>,
     sanitizer: TerminalSanitizer,
     prompt_view: PromptView,
+    tui_redraw_debouncer: TargetTuiRedrawDebouncer,
 }
 
 impl TerminalProxy {
@@ -282,14 +289,17 @@ impl TerminalProxy {
         prompt_rx: mpsc::Receiver<PromptRequest>,
     ) -> Result<Self> {
         let tty = Tty::open()?;
+        let pty_master = File::from(pty_master);
         let prompt_view = PromptView::new(tty.supports_color())?;
+        let tui_redraw_debouncer = TargetTuiRedrawDebouncer::new(&pty_master)?;
         Ok(Self {
             tty,
-            pty_master: File::from(pty_master),
+            pty_master,
             child,
             prompt_rx,
             sanitizer: TerminalSanitizer::new(),
             prompt_view,
+            tui_redraw_debouncer,
         })
     }
 
@@ -403,7 +413,7 @@ impl TerminalProxy {
             self.tty.write_all(ENABLE_BRACKETED_PASTE)?;
         }
         self.tty.set_raw()?;
-        self.signal_target_tui_redraw();
+        self.tui_redraw_debouncer.schedule();
         Ok(())
     }
 
@@ -469,13 +479,13 @@ impl TerminalProxy {
             .context("failed to show prompt seal")
     }
 
-    fn signal_target_tui_redraw(&self) {
+    fn signal_target_tui_redraw(pty_master: BorrowedFd<'_>) {
         let mut foreground_pgrp: libc::pid_t = 0;
         // SAFETY: ioctl(TIOCGPGRP) writes one pid_t into the valid local
-        // pointer. The fd is the open pty master owned by this proxy.
+        // pointer. The fd is an open pty master owned by the caller.
         if unsafe {
             libc::ioctl(
-                self.pty_master.as_raw_fd(),
+                pty_master.as_raw_fd(),
                 libc::TIOCGPGRP,
                 &mut foreground_pgrp,
             )
@@ -487,6 +497,54 @@ impl TerminalProxy {
 
         if foreground_pgrp > 0 {
             let _ = kill(Pid::from_raw(-foreground_pgrp), Signal::SIGWINCH);
+        }
+    }
+}
+
+/// Debounces SIGWINCH after trusted prompts so TUI apps redraw without seeing
+/// extra signal interruptions while Cage Box is still restoring terminal state.
+struct TargetTuiRedrawDebouncer {
+    tx: Option<mpsc::Sender<()>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl TargetTuiRedrawDebouncer {
+    fn new(pty_master: &File) -> Result<Self> {
+        let pty_master = pty_master
+            .try_clone()
+            .context("failed to clone pty master for redraw scheduler")?;
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            while rx.recv().is_ok() {
+                loop {
+                    match rx.recv_timeout(SIGWINCH_DEBOUNCE_DELAY) {
+                        Ok(()) => {}
+                        Err(RecvTimeoutError::Timeout) => break,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+                TerminalProxy::signal_target_tui_redraw(pty_master.as_fd());
+            }
+        });
+
+        Ok(Self {
+            tx: Some(tx),
+            worker: Some(worker),
+        })
+    }
+
+    fn schedule(&self) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for TargetTuiRedrawDebouncer {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
     }
 }
