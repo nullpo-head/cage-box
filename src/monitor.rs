@@ -513,7 +513,10 @@ impl<'fd> SeccompContext for &ScmpNotifReqContext<'fd> {
     }
     fn validate(&self) -> SysResult<()> {
         notify_id_valid(self.notif_fd.as_raw_fd(), self.req.id).map_err(|e| {
-            SyscallError::Errno(e.sysrawrc().map_or(Errno::EINVAL, |rc| Errno::from_raw(rc)))
+            SyscallError::Errno(
+                e.sysrawrc()
+                    .map_or(Errno::EINVAL, |rc| Errno::from_raw(rc.abs())),
+            )
         })
     }
 }
