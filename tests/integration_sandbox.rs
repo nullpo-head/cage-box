@@ -14,7 +14,7 @@
  * limitations under the License.
  **/
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -42,6 +42,251 @@ fn read_file(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
         match file.read(buf) {
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             result => return result,
+        }
+    }
+}
+
+fn allow_rx(path: &Path) -> String {
+    format!("{}@rx", path.to_str().unwrap())
+}
+
+fn allow_r(path: &Path) -> String {
+    format!("{}@r", path.to_str().unwrap())
+}
+
+fn allow_x(path: &Path) -> String {
+    format!("{}@x", path.to_str().unwrap())
+}
+
+fn test_binary_dirs() -> (std::path::PathBuf, std::path::PathBuf) {
+    let exe = std::env::current_exe().expect("current test executable");
+    let deps_dir = exe.parent().expect("test executable parent").to_path_buf();
+    let debug_dir = deps_dir
+        .parent()
+        .expect("test executable grandparent")
+        .to_path_buf();
+    (deps_dir, debug_dir)
+}
+
+fn compile_rust_helper(dir: &Path, name: &str, contents: &str) -> std::path::PathBuf {
+    let source = dir.join(format!("{name}.rs"));
+    let binary = dir.join(name);
+    std::fs::write(&source, contents)
+        .unwrap_or_else(|error| panic!("write {name} helper source: {error}"));
+    let out = Command::new("rustc")
+        .arg(&source)
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .unwrap_or_else(|error| panic!("run rustc for {name} helper: {error}"));
+    assert!(
+        out.status.success(),
+        "rustc failed for {name}\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    binary
+}
+
+fn run_interactive_until_target_prompt(
+    command: Command,
+    target_fragment: &str,
+    target_answer: &[u8],
+) -> (std::process::ExitStatus, String, bool) {
+    run_interactive_until_target_prompt_with_delay(
+        command,
+        target_fragment,
+        target_answer,
+        Duration::ZERO,
+    )
+}
+
+fn run_interactive_until_target_prompt_with_delay(
+    mut command: Command,
+    target_fragment: &str,
+    target_answer: &[u8],
+    target_answer_delay: Duration,
+) -> (std::process::ExitStatus, String, bool) {
+    let pty = nix::pty::openpty(None, None).expect("open pty");
+    let slave = File::from(pty.slave);
+    command
+        .stdin(Stdio::from(slave.try_clone().expect("dup pty slave")))
+        .stdout(Stdio::from(slave.try_clone().expect("dup pty slave")))
+        .stderr(Stdio::from(slave.try_clone().expect("dup pty slave")));
+
+    unsafe {
+        command.pre_exec(|| {
+            // SAFETY: setsid and TIOCSCTTY are child setup operations performed
+            // immediately before exec in the spawned process.
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = command.spawn().expect("spawn cage-box under pty");
+    drop(slave);
+
+    let mut master = File::from(pty.master);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut transcript = Vec::new();
+    let mut answered_target = false;
+    let mut answered_until = 0usize;
+    let mut buf = [0u8; 4096];
+
+    loop {
+        if let Some(status) = child.try_wait().expect("poll child") {
+            return (
+                status,
+                String::from_utf8_lossy(&transcript).into_owned(),
+                answered_target,
+            );
+        }
+
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let status = child.wait().expect("wait killed child");
+            return (
+                status,
+                String::from_utf8_lossy(&transcript).into_owned(),
+                answered_target,
+            );
+        }
+
+        let mut pollfd = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll receives a valid pointer to one pollfd.
+        let poll_result = unsafe { libc::poll(&mut pollfd, 1, 50) };
+        assert!(
+            poll_result >= 0,
+            "poll failed: {}",
+            io::Error::last_os_error()
+        );
+        if poll_result == 0 {
+            continue;
+        }
+
+        match read_file(&mut master, &mut buf) {
+            Ok(0) => continue,
+            Ok(n) => transcript.extend_from_slice(&buf[..n]),
+            Err(e) if e.raw_os_error() == Some(libc::EIO) => continue,
+            Err(e) => panic!("failed to read pty: {e}"),
+        }
+
+        let new_transcript = String::from_utf8_lossy(&transcript[answered_until..]);
+        if new_transcript.contains("Cage Box: access requested") {
+            if new_transcript.contains(target_fragment) {
+                std::thread::sleep(target_answer_delay);
+                master
+                    .write_all(target_answer)
+                    .expect("answer target interactive prompt");
+                answered_target = true;
+            } else {
+                master
+                    .write_all(b"1\n")
+                    .expect("answer preliminary interactive prompt");
+            }
+            answered_until = transcript.len();
+        }
+    }
+}
+
+fn run_interactive_shell_command(mut command: Command, shell_command: &[u8]) -> (i32, String) {
+    let pty = nix::pty::openpty(None, None).expect("open pty");
+    let slave = File::from(pty.slave);
+    command
+        .stdin(Stdio::from(slave.try_clone().expect("dup pty slave")))
+        .stdout(Stdio::from(slave.try_clone().expect("dup pty slave")))
+        .stderr(Stdio::from(slave.try_clone().expect("dup pty slave")));
+
+    unsafe {
+        command.pre_exec(|| {
+            // SAFETY: setsid and TIOCSCTTY are child setup operations performed
+            // immediately before exec in the spawned process.
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = command.spawn().expect("spawn cage-box under pty");
+    drop(slave);
+
+    let mut master = File::from(pty.master);
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut transcript = Vec::new();
+    let mut command_sent = false;
+    let mut exit_sent = false;
+    let mut answered_until = 0usize;
+    let mut buf = [0u8; 4096];
+
+    loop {
+        if let Some(status) = child.try_wait().expect("poll child") {
+            return (
+                status.code().unwrap_or(1),
+                String::from_utf8_lossy(&transcript).into_owned(),
+            );
+        }
+
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let status = child.wait().expect("wait killed child");
+            return (
+                status.code().unwrap_or(124),
+                String::from_utf8_lossy(&transcript).into_owned(),
+            );
+        }
+
+        let mut pollfd = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll receives a valid pointer to one pollfd.
+        let poll_result = unsafe { libc::poll(&mut pollfd, 1, 50) };
+        assert!(
+            poll_result >= 0,
+            "poll failed: {}",
+            io::Error::last_os_error()
+        );
+        if poll_result == 0 {
+            continue;
+        }
+
+        match read_file(&mut master, &mut buf) {
+            Ok(0) => continue,
+            Ok(n) => transcript.extend_from_slice(&buf[..n]),
+            Err(e) if e.raw_os_error() == Some(libc::EIO) => continue,
+            Err(e) => panic!("failed to read pty: {e}"),
+        }
+
+        let text = String::from_utf8_lossy(&transcript);
+        if !command_sent && text.contains("CBTEST$ ") {
+            master.write_all(shell_command).expect("send shell command");
+            command_sent = true;
+        }
+
+        let new_transcript = String::from_utf8_lossy(&transcript[answered_until..]);
+        if new_transcript.contains("Cage Box: access requested") {
+            std::thread::sleep(Duration::from_millis(500));
+            master.write_all(b"1\n").expect("answer interactive prompt");
+            answered_until = transcript.len();
+        }
+
+        if command_sent && !exit_sent && text.matches("CBTEST$ ").count() >= 2 {
+            master.write_all(b"exit\n").expect("exit shell");
+            exit_sent = true;
         }
     }
 }
@@ -191,6 +436,217 @@ fn integration_interactive_prompt_allows_access_under_pty() {
         assert!(
             transcript.contains(EXPECTED_CONTENT),
             "expected cat output in transcript: {transcript}"
+        );
+    });
+}
+
+#[test]
+fn integration_interactive_runtime_execve_allows_after_prompt() {
+    run_with_timeout(Duration::from_secs(8), || {
+        let bin = bin_path();
+        let shell = std::fs::canonicalize("/bin/sh").expect("canonicalize /bin/sh");
+        let (deps_dir, debug_dir) = test_binary_dirs();
+
+        let mut command = Command::new(&bin);
+        command.current_dir("/");
+        command.env("PWD", "/");
+        command.args(&[
+            "--interactive",
+            "--allow-path",
+            &allow_rx(&shell),
+            "--allow-path",
+            &allow_r(&deps_dir),
+            "--allow-path",
+            &allow_r(&debug_dir),
+            "--allow-path",
+            "%system_libs@r",
+            "--",
+            shell.to_str().unwrap(),
+            "-c",
+            "exec /bin/true",
+        ]);
+
+        let (status, transcript, answered) =
+            run_interactive_until_target_prompt(command, "true", b"1\n");
+        assert!(answered, "execute prompt was not shown: {transcript}");
+        assert!(
+            status.success(),
+            "expected prompted runtime exec success, transcript: {transcript}"
+        );
+    });
+}
+
+#[test]
+fn integration_interactive_runtime_execve_allow_all_future_does_not_warn_organic() {
+    run_with_timeout(Duration::from_secs(8), || {
+        let bin = bin_path();
+        let shell = std::fs::canonicalize("/bin/sh").expect("canonicalize /bin/sh");
+        let (deps_dir, debug_dir) = test_binary_dirs();
+
+        let mut command = Command::new(&bin);
+        command.current_dir("/");
+        command.env("PWD", "/");
+        command.args(&[
+            "--interactive",
+            "--allow-path",
+            &allow_rx(&shell),
+            "--allow-path",
+            &allow_r(&deps_dir),
+            "--allow-path",
+            &allow_r(&debug_dir),
+            "--allow-path",
+            "%system_libs@r",
+            "--",
+            shell.to_str().unwrap(),
+            "-c",
+            "exec /bin/true",
+        ]);
+
+        let (status, transcript, answered) =
+            run_interactive_until_target_prompt(command, "true", b"6\n");
+        assert!(answered, "execute prompt was not shown: {transcript}");
+        assert!(
+            status.success(),
+            "expected global-allow runtime exec success, transcript: {transcript}"
+        );
+        assert!(
+            !transcript.contains("Organic execveat is not supported"),
+            "execve was misclassified as organic execveat: {transcript}"
+        );
+    });
+}
+
+#[test]
+fn integration_interactive_restarted_execve_does_not_warn_organic_execveat() {
+    run_with_timeout(Duration::from_secs(8), || {
+        let bin = bin_path();
+        let dir = tempdir().expect("create tempdir");
+        let helper = compile_rust_helper(
+            dir.path(),
+            "signal_during_exec",
+            include_str!("fixtures/ptrace_exec/signal_during_exec.rs"),
+        );
+        let (deps_dir, debug_dir) = test_binary_dirs();
+
+        let mut command = Command::new(&bin);
+        command.current_dir("/");
+        command.env("PWD", "/");
+        command.args(&[
+            "--interactive",
+            "--allow-path",
+            &allow_rx(&helper),
+            "--allow-path",
+            &allow_r(&deps_dir),
+            "--allow-path",
+            &allow_r(&debug_dir),
+            "--allow-path",
+            "%system_libs@r",
+            "--allow-path",
+            "/@r",
+            "--",
+            helper.to_str().unwrap(),
+        ]);
+
+        let (status, transcript, answered) = run_interactive_until_target_prompt_with_delay(
+            command,
+            "true",
+            b"6\n",
+            Duration::from_millis(500),
+        );
+        assert!(answered, "execute prompt was not shown: {transcript}");
+        assert!(
+            status.success(),
+            "expected restarted runtime exec success, transcript: {transcript}"
+        );
+        assert!(
+            !transcript.contains("Organic execveat is not supported"),
+            "restarted execve was misclassified as organic execveat: {transcript}"
+        );
+        assert!(
+            !transcript.contains("signal-during-exec"),
+            "signal handler ran while rewritten exec had an injected FD: {transcript}"
+        );
+    });
+}
+
+#[test]
+fn integration_interactive_runtime_execve_denies_after_prompt() {
+    run_with_timeout(Duration::from_secs(8), || {
+        let bin = bin_path();
+        let shell = std::fs::canonicalize("/bin/sh").expect("canonicalize /bin/sh");
+        let (deps_dir, debug_dir) = test_binary_dirs();
+
+        let mut command = Command::new(&bin);
+        command.current_dir("/");
+        command.env("PWD", "/");
+        command.args(&[
+            "--interactive",
+            "--allow-path",
+            &allow_rx(&shell),
+            "--allow-path",
+            &allow_r(&deps_dir),
+            "--allow-path",
+            &allow_r(&debug_dir),
+            "--allow-path",
+            "%system_libs@r",
+            "--",
+            shell.to_str().unwrap(),
+            "-c",
+            "exec /bin/true",
+        ]);
+
+        let (status, transcript, answered) =
+            run_interactive_until_target_prompt(command, "true", b"4\n");
+        assert!(answered, "execute prompt was not shown: {transcript}");
+        assert!(
+            !status.success(),
+            "expected prompted runtime exec denial, transcript: {transcript}"
+        );
+        assert!(
+            transcript.contains("Operation not permitted"),
+            "expected EPERM in transcript: {transcript}"
+        );
+    });
+}
+
+#[test]
+fn integration_interactive_bash_execve_does_not_become_organic_execveat() {
+    run_with_timeout(Duration::from_secs(10), || {
+        let bin = bin_path();
+        let bash = std::fs::canonicalize("/bin/bash").expect("canonicalize /bin/bash");
+        let cwd = std::env::current_dir().expect("current dir");
+
+        let mut command = Command::new(&bin);
+        command.env("PS1", "CBTEST$ ");
+        command.args(&[
+            "--interactive",
+            "--allow-path",
+            "/proc@r",
+            "--allow-path",
+            "/bin/ld.so@r",
+            "--allow-path",
+            &allow_r(&cwd),
+            "--allow-path",
+            &allow_rx(&bash),
+            "--allow-path",
+            "/@r",
+            "--",
+            bash.to_str().unwrap(),
+            "--noprofile",
+            "--norc",
+            "-i",
+        ]);
+
+        let (code, transcript) = run_interactive_shell_command(command, b"cat /proc/self/comm\n");
+        assert_eq!(code, 0, "interactive shell failed: {transcript}");
+        assert!(
+            !transcript.contains("Organic execveat is not supported"),
+            "execve was misclassified as organic execveat: {transcript}"
+        );
+        assert!(
+            transcript.contains("Cage Box: access requested")
+                && transcript.contains("/usr/bin/cat"),
+            "expected execute prompt for cat: {transcript}"
         );
     });
 }
@@ -427,6 +883,416 @@ fn integration_seccomp_openat_cat() {
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert_eq!(stdout, EXPECTED_CONTENT, "expected file contents");
+    });
+}
+
+#[test]
+fn integration_seccomp_all_syscalls_traces_runtime_execve() {
+    run_with_timeout(Duration::from_secs(5), || {
+        let bin = bin_path();
+        let shell = std::fs::canonicalize("/bin/sh").expect("canonicalize /bin/sh");
+        let true_bin = std::fs::canonicalize("/bin/true").expect("canonicalize /bin/true");
+
+        let out = Command::new(&bin)
+            .args(&[
+                "--seccomp-all-syscalls",
+                "--allow-path",
+                &allow_rx(&shell),
+                "--allow-path",
+                &allow_rx(&true_bin),
+                "--allow-path",
+                "%system_libs@r",
+                "--",
+                shell.to_str().unwrap(),
+                "-c",
+                "exec /bin/true",
+            ])
+            .output()
+            .expect("failed to run cage-box");
+
+        assert!(
+            out.status.success(),
+            "expected runtime exec success, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    });
+}
+
+#[test]
+fn integration_seccomp_all_syscalls_denies_runtime_execve_without_x() {
+    run_with_timeout(Duration::from_secs(5), || {
+        let bin = bin_path();
+        let shell = std::fs::canonicalize("/bin/sh").expect("canonicalize /bin/sh");
+
+        let out = Command::new(&bin)
+            .args(&[
+                "--seccomp-all-syscalls",
+                "--allow-path",
+                &allow_rx(&shell),
+                "--allow-path",
+                "%system_libs@r",
+                "--",
+                shell.to_str().unwrap(),
+                "-c",
+                "exec /bin/true",
+            ])
+            .output()
+            .expect("failed to run cage-box");
+
+        assert!(!out.status.success(), "expected runtime exec denial");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("Operation not permitted"),
+            "expected EPERM in stderr, got: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    });
+}
+
+#[test]
+fn integration_seccomp_all_syscalls_executes_with_x_without_r() {
+    run_with_timeout(Duration::from_secs(5), || {
+        let bin = bin_path();
+        let shell = std::fs::canonicalize("/bin/sh").expect("canonicalize /bin/sh");
+        let true_bin = std::fs::canonicalize("/bin/true").expect("canonicalize /bin/true");
+
+        let out = Command::new(&bin)
+            .args(&[
+                "--seccomp-all-syscalls",
+                "--allow-path",
+                &allow_rx(&shell),
+                "--allow-path",
+                &allow_x(&true_bin),
+                "--allow-path",
+                "%system_libs@r",
+                "--",
+                shell.to_str().unwrap(),
+                "-c",
+                "exec /bin/true",
+            ])
+            .output()
+            .expect("failed to run cage-box");
+
+        assert!(
+            out.status.success(),
+            "expected runtime exec success with execute-only rule, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    });
+}
+
+#[test]
+fn integration_seccomp_all_syscalls_executes_initial_command_with_x_without_r() {
+    run_with_timeout(Duration::from_secs(5), || {
+        let bin = bin_path();
+        let true_bin = std::fs::canonicalize("/bin/true").expect("canonicalize /bin/true");
+
+        let out = Command::new(&bin)
+            .args(&[
+                "--seccomp-all-syscalls",
+                "--allow-path",
+                &allow_x(&true_bin),
+                "--allow-path",
+                "%system_libs@r",
+                "--",
+                true_bin.to_str().unwrap(),
+            ])
+            .output()
+            .expect("failed to run cage-box");
+
+        assert!(
+            out.status.success(),
+            "expected initial command success with execute-only rule, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    });
+}
+
+#[test]
+fn integration_ptrace_supervisor_waits_for_descendants_after_root_exit() {
+    run_with_timeout(Duration::from_secs(10), || {
+        let bin = bin_path();
+        let dir = tempdir().expect("create tempdir");
+        let helper = compile_rust_helper(
+            dir.path(),
+            "root_exits_before_descendant",
+            include_str!("fixtures/ptrace_exec/root_exits_before_descendant.rs"),
+        );
+        let mut marker = tempfile::tempfile().expect("create descendant marker");
+        // SAFETY: both fcntl commands operate on the valid marker descriptor;
+        // clearing FD_CLOEXEC keeps it available to the sandboxed helper.
+        unsafe {
+            let flags = libc::fcntl(marker.as_raw_fd(), libc::F_GETFD);
+            assert!(flags >= 0, "get marker FD flags failed");
+            assert_eq!(
+                libc::fcntl(marker.as_raw_fd(), libc::F_SETFD, flags & !libc::FD_CLOEXEC),
+                0,
+                "clear marker FD_CLOEXEC failed"
+            );
+        }
+        let marker_fd = marker.as_raw_fd().to_string();
+
+        let status = Command::new(&bin)
+            .args(&[
+                "--seccomp-all-syscalls",
+                "--allow-path",
+                &allow_rx(&helper),
+                "--allow-path",
+                "%system_libs@r",
+                "--",
+                helper.to_str().unwrap(),
+                &marker_fd,
+            ])
+            .status()
+            .expect("failed to run cage-box");
+
+        assert_eq!(status.code(), Some(7), "root exit status was not preserved");
+        marker.rewind().expect("rewind descendant marker");
+        let mut contents = String::new();
+        marker
+            .read_to_string(&mut contents)
+            .expect("read descendant marker");
+        assert_eq!(
+            contents, "done",
+            "descendant did not finish before cage-box"
+        );
+    });
+}
+
+#[test]
+fn integration_seccomp_all_syscalls_multithreaded_execve_succeeds() {
+    run_with_timeout(Duration::from_secs(10), || {
+        let bin = bin_path();
+        let dir = tempdir().expect("create tempdir");
+        let helper = compile_rust_helper(
+            dir.path(),
+            "multithread_exec",
+            include_str!("fixtures/ptrace_exec/multithread_exec.rs"),
+        );
+        let true_bin = std::fs::canonicalize("/bin/true").expect("canonicalize /bin/true");
+
+        let out = Command::new(&bin)
+            .args(&[
+                "--seccomp-all-syscalls",
+                "--allow-path",
+                &allow_rx(&helper),
+                "--allow-path",
+                &allow_rx(&true_bin),
+                "--allow-path",
+                "%system_libs@r",
+                "--",
+                helper.to_str().unwrap(),
+            ])
+            .output()
+            .expect("failed to run cage-box");
+
+        assert!(
+            out.status.success(),
+            "expected multithreaded exec success, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    });
+}
+
+#[test]
+fn integration_seccomp_all_syscalls_multithreaded_execve_denies_without_x() {
+    run_with_timeout(Duration::from_secs(10), || {
+        let bin = bin_path();
+        let dir = tempdir().expect("create tempdir");
+        let helper = compile_rust_helper(
+            dir.path(),
+            "multithread_exec",
+            include_str!("fixtures/ptrace_exec/multithread_exec.rs"),
+        );
+
+        let out = Command::new(&bin)
+            .args(&[
+                "--seccomp-all-syscalls",
+                "--allow-path",
+                &allow_rx(&helper),
+                "--allow-path",
+                "%system_libs@r",
+                "--",
+                helper.to_str().unwrap(),
+            ])
+            .output()
+            .expect("failed to run cage-box");
+
+        assert!(!out.status.success(), "expected multithreaded exec denial");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("exec failed"),
+            "expected helper to observe exec failure, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    });
+}
+
+#[test]
+fn integration_seccomp_all_syscalls_concurrent_execve_does_not_nest_waits() {
+    run_with_timeout(Duration::from_secs(10), || {
+        let bin = bin_path();
+        let dir = tempdir().expect("create tempdir");
+        let helper = compile_rust_helper(
+            dir.path(),
+            "concurrent_exec",
+            include_str!("fixtures/ptrace_exec/concurrent_exec.rs"),
+        );
+
+        let out = Command::new(&bin)
+            .args(&[
+                "--seccomp-all-syscalls",
+                "--allow-path",
+                &allow_rx(&helper),
+                "--allow-path",
+                "%system_libs@r",
+                "--",
+                helper.to_str().unwrap(),
+            ])
+            .output()
+            .expect("failed to run cage-box");
+
+        assert!(
+            out.status.success(),
+            "concurrent exec handling failed, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("concurrent exec errors: [1, 16]"),
+            "helper did not exercise the EBUSY path, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    });
+}
+
+#[test]
+fn integration_failed_exec_restores_original_registers() {
+    run_with_timeout(Duration::from_secs(10), || {
+        let bin = bin_path();
+        let dir = tempdir().expect("create tempdir");
+        let helper = compile_rust_helper(
+            dir.path(),
+            "failed_exec",
+            include_str!("fixtures/ptrace_exec/failed_exec.rs"),
+        );
+        let true_bin = std::fs::canonicalize("/bin/true").expect("canonicalize /bin/true");
+
+        let out = Command::new(&bin)
+            .args(&[
+                "--seccomp-all-syscalls",
+                "--allow-path",
+                &allow_rx(&helper),
+                "--allow-path",
+                &allow_x(&true_bin),
+                "--allow-path",
+                "%system_libs@r",
+                "--",
+                helper.to_str().unwrap(),
+            ])
+            .output()
+            .expect("failed to run cage-box");
+
+        assert!(
+            out.status.success(),
+            "failed exec did not restore its syscall result, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("registers restored=true"),
+            "helper did not verify register restoration, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    });
+}
+
+#[test]
+fn integration_non_executable_file_is_not_injected() {
+    run_with_timeout(Duration::from_secs(10), || {
+        let bin = bin_path();
+        let dir = tempdir().expect("create tempdir");
+        let helper = compile_rust_helper(
+            dir.path(),
+            "non_executable_exec",
+            include_str!("fixtures/ptrace_exec/non_executable_exec.rs"),
+        );
+        let mut modes = vec![("no-execute-bits", 0o644)];
+        if !nix::unistd::geteuid().is_root() {
+            // The file owner class takes precedence over "other", so this has
+            // an execute bit and is readable, but is not executable by its owner.
+            modes.push(("wrong-execute-class", 0o401));
+        }
+
+        for (name, mode) in modes {
+            let target = dir.path().join(name);
+            std::fs::write(&target, b"not an executable").expect("write non-executable target");
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode))
+                .expect("set non-executable mode");
+
+            let out = Command::new(&bin)
+                .args(&[
+                    "--seccomp-all-syscalls",
+                    "--allow-path",
+                    &allow_rx(&helper),
+                    "--allow-path",
+                    &allow_x(&target),
+                    "--allow-path",
+                    "%system_libs@r",
+                    "--",
+                    helper.to_str().unwrap(),
+                    target.to_str().unwrap(),
+                ])
+                .output()
+                .expect("failed to run cage-box");
+
+            assert!(
+                out.status.success(),
+                "non-executable mode {mode:o} handling failed, stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("errno=13, fds unchanged=true"),
+                "helper did not verify non-injection for mode {mode:o}, stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    });
+}
+
+#[test]
+fn integration_seccomp_all_syscalls_denies_organic_execveat() {
+    run_with_timeout(Duration::from_secs(10), || {
+        let bin = bin_path();
+        let dir = tempdir().expect("create tempdir");
+        let helper = compile_rust_helper(
+            dir.path(),
+            "organic_execveat",
+            include_str!("fixtures/ptrace_exec/organic_execveat.rs"),
+        );
+        let true_bin = std::fs::canonicalize("/bin/true").expect("canonicalize /bin/true");
+
+        let out = Command::new(&bin)
+            .args(&[
+                "--seccomp-all-syscalls",
+                "--allow-path",
+                &allow_rx(&helper),
+                "--allow-path",
+                &allow_rx(&true_bin),
+                "--allow-path",
+                "%system_libs@r",
+                "--",
+                helper.to_str().unwrap(),
+            ])
+            .output()
+            .expect("failed to run cage-box");
+
+        assert!(!out.status.success(), "expected organic execveat denial");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Organic execveat is not supported by Cage Box yet"),
+            "expected organic execveat warning, stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("Operation not permitted"),
+            "expected helper to observe EPERM, stderr: {stderr}"
+        );
     });
 }
 

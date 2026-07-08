@@ -70,12 +70,12 @@ Then, Cage Box hooks `open` syscall family by seccomp_unotify.
 When file accesses happen, Cage Box asks the user interactively whether they want to allow that access or not.
 If users allow them, Cage Box emulates `open` syscalls and injects result FDs to the target process.
 
-### 3. [Unimplemented yet]: regular seccomp-BPF + ptrace (to replace execve with execveat so that we can hook it via notify):
+### 3. regular seccomp-BPF + ptrace (to replace execve with execveat so that we can hook it via notify):
 
 A remaining issue of the approach of Landlock + seccomp_unotify for the interactive mode is a fact that a monitor process cannot emulate execve for the target process.
 However, we also want to interactively allow or deny `execve` as a type of file accesses as well.
 
-For this purpose, Cage Box also uses seccomp-BPF + ptrace to hook `execve` syscall by ptrace.
+For this purpose, Cage Box also uses seccomp-BPF + ptrace to hook `execve` syscall by ptrace. When starting the target process at start up, the forked child stops itself with SIGSTOP, and the parent attaches it by PTRACE_SEIZE and restarts the child.
 
 #### 3.1 Basic: ELF apps
 
@@ -83,19 +83,45 @@ After trapping an `execve` call, Cage Box replaces the syscall number to call wi
 
 1. The target process calls `execve`.
 2. The ptrace monitor of Cage Box traps it by ptrace (The seccomp bpf filter returns the ptrace value). Replace the system call number with that of `execveat`. Replace the fd with an unused FD. Remember the path and args in a shared map structure between the ptrace monitor and the notification monitor. Replace `pathname` with the pointer to the null character at the end.
-   - When starting this procedure, Cage Box checks if the target process has multiple threads. If it has the multiple threads, Cage Box shows an error message and denies the system call with ENOSYS for now. This is because of a potential race condition where the FD number unused in step 2 might be allocated by other threads.
+   - List the current sibling threads and send `PTRACE_INTERRUPT` to each one,
+     but do not wait for the resulting stops. Keep the known sibling TIDs for
+     failure cleanup.
+   - Reserve a high unused FD, bounded by the target's `RLIMIT_NOFILE`, to reduce
+     the chance that a still-running sibling allocates the same descriptor.
+     This is a best-effort collision mitigation rather than a race-free FD
+     reservation.
+   - Allow only one rewritten exec per thread group. Reject another `execve`
+     from the same TGID with `EBUSY` while the first is active.
+   - Cage Box does not support FD tables shared across different thread groups,
+     such as `clone(CLONE_FILES)` without `CLONE_THREAD`. FD reservation only
+     coordinates tasks in the exec caller's thread group.
 3. The ptrace monitor continues the target process by `PTRACE_SYSCALL`.
-4. The notification monitor of Cage Box is notified for `execveat`. Get the args and the FD number to inject from the shared data structure. Do the permission check against the requested path, and inject the FD with the opened file path if the access is allowed.
-5. If `execveat` succeeds, the ptrace monitor traps `PTRACE_EVENT_EXEC`. If it fails, the ptrace monitor should trap the syscall exit event, or a process exit event. In either case, the ptrace monitor cleans up the exec args data from the shared map structure.
+4. The notification monitor of Cage Box is notified for `execveat`. Get the args and the FD number to inject from the shared data structure. Do the permission check against the requested path. If the access is allowed, create or reuse a memfd copy of the executable and inject that FD, not the original executable FD. Executing a memfd works inside the restricted Landlock domain and avoids requiring read permission in Cage Box rules for executable paths.
+   - Before injecting a memfd, verify that the original object is a regular file
+     with at least one executable mode bit and that it passes an `X_OK` check
+     under the target's effective credentials. This prevents a failed exec from
+     exposing the contents of an arbitrary readable, non-executable file through
+     the intentionally retained memfd.
+   - Cache recently copied executable memfds up to 300 MiB in total.
+   - Before reusing a cached memfd, compare the source executable's stat metadata. If it changed, refresh the memfd contents so Cage Box never executes stale cached bytes.
+   - Bound each copy to the source's pre-copy size and compare stat metadata
+     again afterward. Reject the exec if the source changed while being copied.
+5. If `execveat` succeeds, the ptrace monitor traps `PTRACE_EVENT_EXEC`. If it fails, the ptrace monitor should trap the syscall exit event, or a process exit event. In either case, the ptrace monitor cleans up the exec args data from the shared map structure. On failure, send `PTRACE_SYSCALL` to every known sibling without tracking whether each one had actually stopped. A delayed interrupt stop that arrives afterward is resumed by the normal ptrace event loop.
+   - For implementation simplicity, a memfd injected before a failed `execveat`
+     remains open in the target process. The memfd is sealed against mutation,
+     but the old image can read its contents even when Cage Box granted only
+     execute permission. It is closed when the target closes it, a later
+     successful exec applies `O_CLOEXEC`, or the process exits. Repeated failed
+     execs can consume the target's FD slots.
 
 Note that the ptrace is configured to trace all descendants.
 
 Regarding `execveat`, we don't support this relatively rare system call for now.
-1. The notification monitor traps `execveat`. It can tell that this `execveat` is an organic one by checking if the shared map structure has information of this system call. If it finds the system call is organic, it denies the system call showing an error message to users that says `execveat` is not supported currently and encourage reporting use cases.
+1. The notification monitor traps `execveat`. It can tell that this `execveat` is an organic one by checking if the shared map structure has information of this system call. If it finds the system call is organic, it denies the system call showing an error message to users that says `execveat` is not supported currently and encourage users to report their use cases.
 
 By implementing this basic flow, `execve` for regular ELF apps.
 
-#### 3.2 Make scripts work
+#### 3.2 [Unimplemented yet] Make scripts work
 
 Some script interpreters such as Node.js check the real path of the given script path, since the parent directory of the executed script path is crucial for their semantics.
 

@@ -29,6 +29,7 @@ mod cli;
 mod interactive;
 mod landlock;
 mod monitor;
+mod ptrace_exec;
 mod rule_language;
 mod rules;
 mod seccomp;
@@ -38,6 +39,7 @@ mod terminal;
 use crate::cli::Cli;
 use crate::interactive::InteractivePolicy;
 use crate::monitor::{setup_seccomp_filter, start_monitoring};
+use crate::ptrace_exec::{ExecRewriteState, start_ptrace_monitor};
 use crate::rule_language::{FileRuleExporter, load_rule_file, save_rule_file};
 use crate::rules::{Rule, RuleSet, SystemResolver};
 use crate::sys_util::create_unix_socketpair;
@@ -82,6 +84,8 @@ fn main() -> Result<()> {
     } else {
         None
     };
+    let trace_exec = args.interactive || args.seccomp_all_syscalls;
+    let exec_state = trace_exec.then(ExecRewriteState::new);
 
     // SAFETY: We do not have any threads at this point
     let child = match unsafe { unistd::fork().with_context(|| "Failed to fork child process")? } {
@@ -96,7 +100,7 @@ fn main() -> Result<()> {
             drop(uxsock_parent);
             let sandbox_result: Result<_> = {
                 landlock::apply(&ruleset).with_context(|| "Failed to apply sandbox rules")?;
-                let notif_fd = setup_seccomp_filter(args.seccomp_all_syscalls || args.interactive)
+                let notif_fd = setup_seccomp_filter(trace_exec, trace_exec)
                     .with_context(|| "Failed to set up seccomp filter")?;
                 uxsock_child
                     .send_fd(notif_fd)
@@ -138,6 +142,13 @@ fn main() -> Result<()> {
         .with_context(|| "No notification fd was sent from the child")?;
 
     if args.interactive {
+        let trace_status = start_ptrace_monitor(
+            child,
+            exec_state
+                .clone()
+                .with_context(|| "interactive mode did not create exec rewrite state")?,
+        )
+        .with_context(|| "Failed to start ptrace monitor")?;
         let prompt_runtime = prompt_runtime
             .take()
             .with_context(|| "interactive mode did not create a prompt runtime")?;
@@ -146,10 +157,10 @@ fn main() -> Result<()> {
         if let Some(path) = args.output_rule_file {
             policy.set_exporter(FileRuleExporter::new(path));
         }
-        start_monitoring(notif_fd, policy);
+        start_monitoring(notif_fd, policy, exec_state.clone());
 
         let proxy = prompt_runtime
-            .into_proxy(child)
+            .into_proxy(child, trace_status)
             .with_context(|| "Failed to initialize terminal proxy")?;
 
         // Let the child do exec after both the monitor and terminal proxy are ready.
@@ -157,14 +168,33 @@ fn main() -> Result<()> {
         let status = proxy.run().with_context(|| "terminal proxy failed")?;
         exit_with_status(status);
     } else {
-        start_monitoring(notif_fd, ruleset.clone());
+        let trace_status = if trace_exec {
+            Some(
+                start_ptrace_monitor(
+                    child,
+                    exec_state
+                        .clone()
+                        .with_context(|| "traced mode did not create exec rewrite state")?,
+                )
+                .with_context(|| "Failed to start ptrace monitor")?,
+            )
+        } else {
+            None
+        };
+        start_monitoring(notif_fd, ruleset.clone(), exec_state.clone());
+
+        // Let the child do exec
+        uxsock_parent.ping()?;
+        let status = if let Some(trace_status) = trace_status {
+            trace_status
+                .recv()
+                .with_context(|| "Failed to wait for traced child process")?
+        } else {
+            waitpid(child, None).with_context(|| "Failed to wait for child process")?
+        };
+
+        exit_with_status(status);
     }
-
-    // Let the child do exec
-    uxsock_parent.ping()?;
-    let status = waitpid(child, None).with_context(|| "Failed to wait for child process")?;
-
-    exit_with_status(status);
 }
 
 fn exit_with_status(status: WaitStatus) -> ! {

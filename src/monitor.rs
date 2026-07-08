@@ -16,11 +16,11 @@
 use anyhow::{Context, Result};
 use bytemuck::NoUninit;
 use libc::{c_int, c_long};
-use libseccomp::{ScmpNotifReq, ScmpNotifResp, error::SeccompErrno};
+use libseccomp::{ScmpAction, ScmpNotifReq, ScmpNotifResp, error::SeccompErrno};
 use libseccomp::{ScmpNotifRespFlags, notify_id_valid};
 use log::{debug, error, trace, warn};
 use nix::errno::Errno;
-use nix::fcntl::AtFlags;
+use nix::fcntl::{AtFlags, OFlag, open};
 use nix::sys::stat::{FchmodatFlags, Mode, fstat};
 use nix::unistd::{AccessFlags, Gid, Uid, faccessat, fchownat, truncate};
 use nix::{NixPath, unistd};
@@ -31,6 +31,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::ptrace_exec::ExecRewriteState;
 use crate::rules::{FdBackedPath, FdBackedPathFlags, Permissions};
 use crate::seccomp::{
     self, PeekError, ProcessMemory, copy_process_bytes, copy_process_path, copy_process_string,
@@ -102,35 +103,77 @@ pub trait Policy: Send + Sync {
 /// Sets up the seccomp notification filter and returns the notification file
 /// descriptor of the installed filter. When `monitor_all_syscalls` is true,
 /// opt-in syscalls handled in interactive mode are also monitored.
-pub fn setup_seccomp_filter(monitor_all_syscalls: bool) -> Result<RawFd> {
-    let mut syscalls: Vec<i32> = DEFAULT_SYSCALLS_TO_MONITOR.to_vec();
+pub fn setup_seccomp_filter(monitor_all_syscalls: bool, trace_exec: bool) -> Result<RawFd> {
+    let mut syscalls: Vec<(i32, ScmpAction)> = DEFAULT_SYSCALLS_TO_MONITOR
+        .iter()
+        .map(|nr| (*nr, ScmpAction::Notify))
+        .collect();
     if monitor_all_syscalls {
-        syscalls.extend_from_slice(EXTRA_SYSCALLS_TO_MONITOR);
+        syscalls.extend(
+            EXTRA_SYSCALLS_TO_MONITOR
+                .iter()
+                .copied()
+                .map(|nr| (nr, ScmpAction::Notify)),
+        );
+    }
+    if trace_exec {
+        syscalls.push((libc::SYS_execve as i32, ScmpAction::Trace(0)));
+        syscalls.push((libc::SYS_execveat as i32, ScmpAction::Notify));
     }
 
-    let notif_fd = seccomp::setup_seccomp_filter(syscalls.into_iter())
+    let notif_fd = seccomp::setup_seccomp_filter_with_actions(syscalls.into_iter())
         .with_context(|| format!("Failed to setup seccomp filter"))?;
 
     Ok(notif_fd)
 }
 
 /// Starts a background thread to monitor and hadle seccomp notifications.
-pub fn start_monitoring(notif_fd: OwnedFd, policy: impl Policy + 'static) {
+pub fn start_monitoring(
+    notif_fd: OwnedFd,
+    policy: impl Policy + 'static,
+    exec_state: Option<ExecRewriteState>,
+) {
     let _ = std::thread::spawn(move || {
         if is_self_ugid_switchable().expect("Failed to test uid/gid switchability") {
             debug!("The monitor thread can switch its effective uid/gid");
-            start_monitoring_inner::<EffectiveUidGid>(notif_fd, policy);
+            start_monitoring_inner::<EffectiveUidGid>(notif_fd, policy, exec_state);
         } else {
             debug!("The monitor thread cannot switch its effective uid/gid");
-            start_monitoring_inner::<UgidNoOp>(notif_fd, policy);
+            start_monitoring_inner::<UgidNoOp>(notif_fd, policy, exec_state);
         }
     });
 }
 
-fn start_monitoring_inner<U: UidGidRAII>(notif_fd: OwnedFd, policy: impl Policy) {
+fn start_monitoring_inner<U: UidGidRAII>(
+    notif_fd: OwnedFd,
+    policy: impl Policy,
+    exec_state: Option<ExecRewriteState>,
+) {
     let memory_warning_shown = Mutex::new(HashSet::<u32>::new());
     monitor_seccomp_notifications(notif_fd.as_fd(), |req| {
-        let tgid = seccomp::get_process_tgid(req.pid).unwrap_or(req.pid);
+        let is_pending_exec = exec_state.as_ref().is_some_and(|state| {
+            state
+                .with_pending(req.pid, |_| ())
+                .is_some()
+        });
+        let tgid = match seccomp::get_process_tgid(req.pid) {
+            Ok(tgid) => tgid,
+            // A rewritten exec notification is keyed by TID and does not use
+            // the TGID for FD injection. Handle it so `mark_notified` drives
+            // the ptrace failure path even if procfs races with thread exit.
+            Err(_) if is_pending_exec => req.pid,
+            Err(e) if exec_state.is_some() => {
+                debug!("Cannot resolve thread group for seccomp notification: {e:?}");
+                let resp = ScmpNotifResp::new_error(
+                    req.id,
+                    -libc::EBUSY,
+                    ScmpNotifRespFlags::empty(),
+                );
+                let _ = resp.respond(notif_fd.as_raw_fd());
+                return;
+            }
+            Err(_) => req.pid,
+        };
         let req = ScmpNotifReqContext {
             req,
             notif_fd: notif_fd.as_fd(),
@@ -138,11 +181,31 @@ fn start_monitoring_inner<U: UidGidRAII>(notif_fd: OwnedFd, policy: impl Policy)
         };
         trace!("Received seccomp notification: {:?}", req);
 
-        let syscall_result = handle_path_syscall::<_, U>(&req, &policy);
+        let syscall_result = handle_path_syscall_with_exec::<_, U>(
+            &req,
+            &policy,
+            exec_state.as_ref(),
+        );
 
         // If the emulated system call needs to return a FD, inject the result FD and send it to the target atomically.
         if let Ok(NotifiedSyscallResult::Fd(fd)) = &syscall_result {
-            if let Err(e) = seccomp::addfd_and_respond(req.notif_fd, req.req.id, fd.as_fd(), 0) {
+            let inject = || {
+                seccomp::addfd_and_respond(req.notif_fd, req.req.id, fd.as_fd(), 0)
+            };
+            let result = match exec_state.as_ref() {
+                Some(exec_state) => exec_state.try_inject_ordinary_fd(req.tgid, inject),
+                None => Some(inject()),
+            };
+            let Some(result) = result else {
+                let resp = ScmpNotifResp::new_error(
+                    req.req.id,
+                    -libc::EBUSY,
+                    ScmpNotifRespFlags::empty(),
+                );
+                let _ = resp.respond(notif_fd.as_raw_fd());
+                return;
+            };
+            if let Err(e) = result {
                 warn!("A file could not be sent to the target process. {e:#?}");
                 // Send EINVAL in case the target is blocked. This would result
                 // in EINPROGRESS if the target syscall is not blocked, which can be ignored.
@@ -155,10 +218,43 @@ fn start_monitoring_inner<U: UidGidRAII>(notif_fd: OwnedFd, policy: impl Policy)
             };
             return;
         }
+        if let Ok(NotifiedSyscallResult::FixedFdAndContinue {
+            fd,
+            target_fd,
+            flags,
+        }) = &syscall_result
+        {
+            if let Err(e) =
+                seccomp::addfd_to_target(
+                    req.notif_fd,
+                    req.req.id,
+                    fd.as_fd(),
+                    *target_fd as RawFd,
+                    *flags,
+                )
+            {
+                warn!("A file could not be injected into fd {target_fd}: {e:#?}");
+                let resp = ScmpNotifResp::new_error(
+                    req.req.id,
+                    -(libc::EINVAL),
+                    ScmpNotifRespFlags::empty(),
+                );
+                let _ = resp.respond(notif_fd.as_raw_fd());
+                return;
+            }
+            if let Err(e) = seccomp::continue_notified_syscall(req.notif_fd, req.req.id) {
+                warn!("Failed to continue execveat after FD injection: {e:#?}");
+            }
+            return;
+        }
 
         // Return the result if the result action is not FD injection.
         let resp = match syscall_result {
             Ok(NotifiedSyscallResult::Fd(_)) => unreachable!(),
+            Ok(NotifiedSyscallResult::FixedFdAndContinue { .. }) => unreachable!(),
+            Ok(NotifiedSyscallResult::Continue) => {
+                ScmpNotifResp::new_continue(req.req.id, ScmpNotifRespFlags::empty())
+            }
             Ok(NotifiedSyscallResult::Int(ret)) => {
                 ScmpNotifResp::new_val(req.req.id, ret, ScmpNotifRespFlags::empty())
             }
@@ -240,6 +336,9 @@ enum SyscallError {
 }
 
 type SysResult<T> = std::result::Result<T, SyscallError>;
+
+/// File descriptor number in the notified target process, not in Cage Box.
+type TargetFd = i32;
 
 impl From<PeekError> for SyscallError {
     fn from(e: PeekError) -> Self {
@@ -570,11 +669,21 @@ enum NotifiedSyscallResult {
     /// number should be returned to the target process as the result of
     /// the syscall.
     Fd(OwnedFd),
+    /// File descriptor that should be injected into a fixed target FD before
+    /// continuing the notified syscall.
+    FixedFdAndContinue {
+        fd: OwnedFd,
+        target_fd: TargetFd,
+        flags: u32,
+    },
+    /// Continue the notified syscall in the target.
+    Continue,
 }
 
-fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
+fn handle_path_syscall_with_exec<C: SeccompContext, Ugid: UidGidRAII>(
     req: C,
     policy: &impl Policy,
+    exec_state: Option<&ExecRewriteState>,
 ) -> SysResult<NotifiedSyscallResult> {
     debug!(
         "handling syscall {:?}",
@@ -1305,6 +1414,7 @@ fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
             debug!("openat2 is not implemented");
             Err(SyscallError::Errno(Errno::EOPNOTSUPP))
         }
+        libc::SYS_execveat => handle_execveat::<_, Ugid>(req, policy, exec_state),
         libc::SYS_readlink | libc::SYS_readlinkat => {
             // Placeholder implementation for testing positive integer return values.
             // TODO: Implement actual readlink logic if needed.
@@ -1396,6 +1506,77 @@ fn handle_symlink<C: SeccompContext, Ugid: UidGidRAII>(
         name.as_c_str(),
     )?;
     Ok(NotifiedSyscallResult::Int(0))
+}
+
+fn handle_execveat<C: SeccompContext, Ugid: UidGidRAII>(
+    req: C,
+    policy: &impl Policy,
+    exec_state: Option<&ExecRewriteState>,
+) -> SysResult<NotifiedSyscallResult> {
+    let Some(exec_state) = exec_state else {
+        return Ok(NotifiedSyscallResult::Continue);
+    };
+    let tid = req.pid();
+    let dirfd = req.arg(0) as RawFd;
+    let pathname_ptr = req.arg(1);
+    let flags = req.arg(4) as c_int;
+    let Some(result) = exec_state.with_pending(tid, |pending| {
+        pending.mark_notified();
+
+        if dirfd != pending.reserved_fd {
+            return Err(SyscallError::Errno(Errno::EPERM));
+        }
+        if flags != libc::AT_EMPTY_PATH {
+            return Err(SyscallError::Errno(Errno::EPERM));
+        }
+        let pathname = copy_process_string(req.pid(), pathname_ptr)?;
+        if !pathname.is_empty() {
+            return Err(SyscallError::Errno(Errno::EPERM));
+        }
+        let executable_stat = fstat(pending.executable.fd().as_raw_fd())?;
+        if !is_executable_file_mode(executable_stat.st_mode) {
+            return Err(SyscallError::Errno(Errno::EACCES));
+        }
+        if !policy.allows_path(&pending.executable, Permissions::EXECUTE) {
+            return Err(SyscallError::Errno(Errno::EPERM));
+        }
+
+        let _ugid_guard = Ugid::set_eid_of(req.pid())?;
+        req.validate()?;
+        faccessat(
+            Some(pending.executable.fd().as_raw_fd()),
+            "",
+            AccessFlags::X_OK,
+            AtFlags::AT_EMPTY_PATH | AtFlags::AT_EACCESS,
+        )?;
+        let fd = exec_state.executable_memfd(&pending.executable, || {
+            let fd = open(
+                pending.executable.path(),
+                OFlag::O_RDONLY | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+            .context("failed to open executable for memfd copy")?;
+            // SAFETY: open returns a new file descriptor owned by this process.
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        })?;
+        Ok(NotifiedSyscallResult::FixedFdAndContinue {
+            fd,
+            target_fd: pending.reserved_fd,
+            flags: libc::O_CLOEXEC as u32,
+        })
+    }) else {
+        warn!(
+            "Organic execveat is not supported by Cage Box yet. Please report your use case if this blocks a real application."
+        );
+        return Err(SyscallError::Errno(Errno::EPERM));
+    };
+
+    result
+}
+
+fn is_executable_file_mode(mode: libc::mode_t) -> bool {
+    mode & libc::S_IFMT == libc::S_IFREG
+        && mode & (libc::S_IXUSR | libc::S_IXGRP | libc::S_IXOTH) != 0
 }
 
 fn handle_mknod<C: SeccompContext, Ugid: UidGidRAII>(
@@ -1664,6 +1845,13 @@ mod tests {
     use std::path::Path;
     use tempfile::{NamedTempFile, tempdir};
 
+    fn handle_path_syscall<C: SeccompContext, Ugid: UidGidRAII>(
+        req: C,
+        policy: &impl Policy,
+    ) -> SysResult<NotifiedSyscallResult> {
+        handle_path_syscall_with_exec::<C, Ugid>(req, policy, None)
+    }
+
     #[derive(Debug, Clone)]
     struct FakeSeccompReq {
         pid: u32,
@@ -1829,6 +2017,15 @@ mod tests {
             .map(|path| Rule::Allow(perms, fs::canonicalize(path).unwrap()))
             .collect();
         RuleSet { rules }
+    }
+
+    #[test]
+    fn executable_file_mode_requires_regular_file_and_execute_bit() {
+        for execute_bit in [libc::S_IXUSR, libc::S_IXGRP, libc::S_IXOTH] {
+            assert!(is_executable_file_mode(libc::S_IFREG | execute_bit));
+        }
+        assert!(!is_executable_file_mode(libc::S_IFREG | 0o644));
+        assert!(!is_executable_file_mode(libc::S_IFDIR | 0o111));
     }
 
     fn alternative_gid_from(gid: u32) -> Gid {

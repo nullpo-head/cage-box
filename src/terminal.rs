@@ -14,12 +14,13 @@
  * limitations under the License.
  **/
 use crate::interactive::{Decision, GlobalDecision, PromptRequest, PromptResult, ProxyPrompt};
+use crate::ptrace_exec::PtraceStatusReceiver;
 use crate::rules::{Permissions, Rule};
 use anyhow::{Context, Result};
 use log::debug;
 use nix::pty::{OpenptyResult, openpty};
 use nix::sys::signal::{Signal, kill};
-use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+use nix::sys::wait::WaitStatus;
 use nix::unistd::Pid;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -260,13 +261,17 @@ impl TerminalPromptRuntime {
     }
 
     /// Convert the parent side into the terminal proxy after fork.
-    pub fn into_proxy(mut self, child: Pid) -> Result<TerminalProxy> {
+    pub fn into_proxy(
+        mut self,
+        child: Pid,
+        child_status: PtraceStatusReceiver,
+    ) -> Result<TerminalProxy> {
         let pty_pair = self
             .pty_pair
             .take()
             .context("terminal prompt runtime parent setup already used")?;
         drop(pty_pair.slave);
-        TerminalProxy::new(pty_pair.master, child, self.prompt_rx)
+        TerminalProxy::new(pty_pair.master, child, self.prompt_rx, child_status)
     }
 }
 
@@ -275,6 +280,7 @@ pub struct TerminalProxy {
     tty: Tty,
     pty_master: File,
     child: Pid,
+    child_status: PtraceStatusReceiver,
     prompt_rx: mpsc::Receiver<PromptRequest>,
     sanitizer: TerminalSanitizer,
     prompt_view: PromptView,
@@ -287,6 +293,7 @@ impl TerminalProxy {
         pty_master: OwnedFd,
         child: Pid,
         prompt_rx: mpsc::Receiver<PromptRequest>,
+        child_status: PtraceStatusReceiver,
     ) -> Result<Self> {
         let tty = Tty::open()?;
         let pty_master = File::from(pty_master);
@@ -296,6 +303,7 @@ impl TerminalProxy {
             tty,
             pty_master,
             child,
+            child_status,
             prompt_rx,
             sanitizer: TerminalSanitizer::new(),
             prompt_view,
@@ -320,14 +328,9 @@ impl TerminalProxy {
             }
 
             if child_status.is_none() {
-                match waitpid(self.child, Some(WaitPidFlag::WNOHANG))
-                    .context("failed to poll child status")?
-                {
-                    WaitStatus::StillAlive => {}
-                    status => {
-                        debug!("interactive child status: {:?}", status);
-                        child_status = Some(status);
-                    }
+                if let Some(status) = self.child_status.try_recv() {
+                    debug!("interactive child status: {:?}", status);
+                    child_status = Some(status);
                 }
             }
 
@@ -470,7 +473,9 @@ impl TerminalProxy {
 
     fn terminate_child_on_tty_close(&self) -> Result<WaitStatus> {
         let _ = kill(Pid::from_raw(-self.child.as_raw()), Signal::SIGHUP);
-        waitpid(self.child, None).context("failed to wait for child after tty close")
+        self.child_status
+            .recv()
+            .context("failed to wait for traced child after tty close")
     }
 
     fn show_session_seal(&mut self) -> Result<()> {

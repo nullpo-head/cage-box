@@ -14,7 +14,9 @@
  * limitations under the License.
  **/
 use anyhow::{Context, Result, anyhow};
-use libseccomp::{ScmpAction, ScmpFilterContext, ScmpNotifReq, ScmpSyscall};
+use libseccomp::{
+    ScmpAction, ScmpFilterContext, ScmpNotifReq, ScmpNotifResp, ScmpNotifRespFlags, ScmpSyscall,
+};
 use log::{debug, warn};
 use nix::errno::Errno;
 use nix::ioctl_write_ptr;
@@ -326,19 +328,20 @@ fn parse_ids(line: &str, kind: &str) -> Result<(u32, u32, u32)> {
     Ok((real, effective, saved))
 }
 
-/// Sets up a seccomp filter that notifies on the specified syscalls.  Returns
-/// the notification file descriptor of the installed filter.  You can handle
-/// notifications by calling `monitor_seccomp_notifications` with the returned
-/// fd.
-pub fn setup_seccomp_filter(syscalls: impl Iterator<Item = i32>) -> Result<RawFd> {
+/// Sets up a seccomp filter with explicit actions per syscall and returns the
+/// notification file descriptor of the installed filter.
+pub fn setup_seccomp_filter_with_actions(
+    rules: impl Iterator<Item = (i32, ScmpAction)>,
+) -> Result<RawFd> {
     let mut filter =
         ScmpFilterContext::new(ScmpAction::Allow).context("Failed to create seccomp filter")?;
 
-    for nr in syscalls {
-        filter.add_rule(ScmpAction::Notify, nr).with_context(|| {
+    for (nr, action) in rules {
+        filter.add_rule(action, nr).with_context(|| {
             format!(
-                "Failed to add rule for nr: {nr}(name: {:?})",
-                ScmpSyscall::from_raw_syscall(nr).get_name()
+                "Failed to add rule for nr: {nr}(name: {:?}, action: {:?})",
+                ScmpSyscall::from_raw_syscall(nr).get_name(),
+                action
             )
         })?;
     }
@@ -433,9 +436,38 @@ pub fn addfd_and_respond(
         newfd: 0,
         newfd_flags: open_flags,
     };
-    // SAFETY: notif_fd is valid during this call since it's a borrowed FD, and
-    // addfd is valid since we have just alloacted it.
+    // SAFETY: both borrowed FDs remain valid during the ioctl, and `addfd` is a
+    // fully initialized value that the kernel only reads during this call.
     unsafe { seccomp_notif_addfd(notif_fd.as_raw_fd(), &addfd) }
+}
+
+/// Injects `fd` into a specific file descriptor number in the notified target.
+///
+/// The caller must send a seccomp response separately after this succeeds.
+pub fn addfd_to_target(
+    notif_fd: BorrowedFd,
+    request_id: u64,
+    fd: BorrowedFd,
+    target_fd: RawFd,
+    fd_flags: u32,
+) -> nix::Result<libc::c_int> {
+    let addfd = libseccomp_sys::seccomp_notif_addfd {
+        id: request_id,
+        flags: libseccomp_sys::SECCOMP_ADDFD_FLAG_SETFD,
+        srcfd: fd.as_raw_fd() as u32,
+        newfd: target_fd as u32,
+        newfd_flags: fd_flags,
+    };
+    // SAFETY: notif_fd and fd are borrowed valid file descriptors for the
+    // duration of the call, and addfd points to an initialized kernel ABI struct.
+    unsafe { seccomp_notif_addfd(notif_fd.as_raw_fd(), &addfd) }
+}
+
+/// Lets a notified syscall continue in the target process.
+pub fn continue_notified_syscall(notif_fd: BorrowedFd, request_id: u64) -> Result<()> {
+    ScmpNotifResp::new_continue(request_id, ScmpNotifRespFlags::empty())
+        .respond(notif_fd.as_raw_fd())
+        .context("failed to continue notified syscall")
 }
 
 #[cfg(test)]
@@ -761,7 +793,9 @@ mod tests {
                 let chmod_nr = ScmpSyscall::from_name("chmod")
                     .expect("Failed to get chmod syscall")
                     .as_raw_syscall();
-                let notif_fd = setup_seccomp_filter([chmod_nr].iter().copied()).unwrap();
+                let notif_fd =
+                    setup_seccomp_filter_with_actions([(chmod_nr, ScmpAction::Notify)].into_iter())
+                        .unwrap();
                 debug!("[child] Seccomp filter set up, notif_fd: {}", notif_fd);
 
                 sender.send_fd(notif_fd).unwrap();
@@ -879,7 +913,10 @@ mod tests {
                 let openat_nr = ScmpSyscall::from_name("openat")
                     .expect("get openat number")
                     .as_raw_syscall();
-                let notif_fd = setup_seccomp_filter([openat_nr].iter().copied()).unwrap();
+                let notif_fd = setup_seccomp_filter_with_actions(
+                    [(openat_nr, ScmpAction::Notify)].into_iter(),
+                )
+                .unwrap();
                 if let Err(e) = sender.send_fd(notif_fd) {
                     let msg = format!("err sendfd {e}");
                     let _ = unistd::write(&msg_w, msg.as_bytes());
