@@ -652,6 +652,50 @@ fn integration_interactive_bash_execve_does_not_become_organic_execveat() {
 }
 
 #[test]
+fn integration_readlink_returns_symlink_target() {
+    run_with_timeout(Duration::from_secs(10), || {
+        let bin = bin_path();
+
+        let dir = tempdir().expect("create tempdir");
+        let target = dir.path().join("target-file");
+        File::create(&target).expect("create target");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+
+        // `--seccomp-all-syscalls` enables the exec/memfd rewrite path (so the
+        // spawned `readlink` runs from a memfd) and monitoring of `readlink`.
+        let out = Command::new(&bin)
+            .args(&[
+                "--seccomp-all-syscalls",
+                "--allow-path",
+                "%system_bins@rx",
+                "--allow-path",
+                "%system_libs@r",
+                "--allow-path",
+                &allow_r(dir.path()),
+                "--",
+                "/usr/bin/readlink",
+                link.to_str().unwrap(),
+            ])
+            .output()
+            .expect("failed to run cage-box");
+
+        assert!(
+            out.status.success(),
+            "readlink under cage-box failed: stdout={:?} stderr={:?}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            stdout.trim_end(),
+            target.to_str().unwrap(),
+            "readlink emulation returned the wrong symlink target",
+        );
+    });
+}
+
+#[test]
 fn integration_deny_tempfile_blocks() {
     run_with_timeout(Duration::from_secs(3), || {
         let bin = bin_path();

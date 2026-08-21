@@ -20,7 +20,7 @@ use libseccomp::{ScmpAction, ScmpNotifReq, ScmpNotifResp, error::SeccompErrno};
 use libseccomp::{ScmpNotifRespFlags, notify_id_valid};
 use log::{debug, error, trace, warn};
 use nix::errno::Errno;
-use nix::fcntl::{AtFlags, OFlag, open};
+use nix::fcntl::{AtFlags, OFlag, open, readlinkat};
 use nix::sys::stat::{FchmodatFlags, Mode, fstat};
 use nix::unistd::{AccessFlags, Gid, Uid, faccessat, fchownat, truncate};
 use nix::{NixPath, unistd};
@@ -88,6 +88,8 @@ static EXTRA_SYSCALLS_TO_MONITOR: &[i32] = &[
     libc::SYS_mknodat as i32,
     libc::SYS_rename as i32,
     libc::SYS_renameat as i32,
+    libc::SYS_readlink as i32,
+    libc::SYS_readlinkat as i32,
 ];
 
 /// Maximum extended attribute size from /usr/include/linux/limits.h
@@ -1420,10 +1422,25 @@ fn handle_path_syscall_with_exec<C: SeccompContext, Ugid: UidGidRAII>(
             Err(SyscallError::Errno(Errno::EOPNOTSUPP))
         }
         libc::SYS_execveat => handle_execveat::<_, Ugid>(req, policy, exec_state),
-        libc::SYS_readlink | libc::SYS_readlinkat => {
-            // Placeholder implementation for testing positive integer return values.
-            // TODO: Implement actual readlink logic if needed.
-            Ok(NotifiedSyscallResult::Int(42))
+        libc::SYS_readlink => {
+            let pathname_ptr = req.arg(0);
+            let buf_ptr = req.arg(1);
+            let bufsiz = req.arg(2) as usize;
+            handle_readlink::<_, Ugid>(
+                req,
+                policy,
+                libc::AT_FDCWD as u64,
+                pathname_ptr,
+                buf_ptr,
+                bufsiz,
+            )
+        }
+        libc::SYS_readlinkat => {
+            let dirfd = req.arg(0);
+            let pathname_ptr = req.arg(1);
+            let buf_ptr = req.arg(2);
+            let bufsiz = req.arg(3) as usize;
+            handle_readlink::<_, Ugid>(req, policy, dirfd, pathname_ptr, buf_ptr, bufsiz)
         }
         _ => {
             return Err(SyscallError::Errno(Errno::EPERM));
@@ -1511,6 +1528,91 @@ fn handle_symlink<C: SeccompContext, Ugid: UidGidRAII>(
         name.as_c_str(),
     )?;
     Ok(NotifiedSyscallResult::Int(0))
+}
+
+fn handle_readlink<C: SeccompContext, Ugid: UidGidRAII>(
+    req: C,
+    policy: &impl Policy,
+    dirfd: u64,
+    pathname_ptr: u64,
+    buf_ptr: u64,
+    bufsiz: usize,
+) -> SysResult<NotifiedSyscallResult> {
+    if bufsiz == 0 {
+        return Err(SyscallError::Errno(Errno::EINVAL));
+    }
+    if buf_ptr == 0 {
+        return Err(SyscallError::Errno(Errno::EFAULT));
+    }
+
+    let (path_buf, fd_flags) = construct_pathbuf(
+        req.pid(),
+        dirfd,
+        pathname_ptr,
+        libc::AT_SYMLINK_NOFOLLOW as u64,
+    )?;
+    let path = FdBackedPath::open_for_target(&path_buf, fd_flags, req.tgid(), req.pid())?;
+    if !policy.allows_path(&path, Permissions::empty()) {
+        return Err(SyscallError::Errno(Errno::EPERM));
+    }
+
+    req.validate()?;
+    let mut mem = ProcessMemory::open(req.pid())?;
+    req.validate()?;
+
+    let _ugid_guard = Ugid::set_eid_of(req.pid())?;
+
+    // The resolved fd is O_PATH|O_NOFOLLOW on the final component. Reject
+    // non-symlinks with EINVAL to match readlink(2), rather than relying on the
+    // errno produced by an empty-path readlinkat against a non-symlink fd.
+    let stat = fstat(path.fd().as_raw_fd())?;
+    if !nix::sys::stat::SFlag::from_bits_truncate(stat.st_mode)
+        .contains(nix::sys::stat::SFlag::S_IFLNK)
+    {
+        return Err(SyscallError::Errno(Errno::EINVAL));
+    }
+
+    let self_leaf = proc_self_leaf_kind(&path_buf);
+    let result_bytes: Vec<u8> = match self_leaf {
+        // `/proc/self` and `/proc/thread-self` are resolved by the kernel against
+        // the monitor process. Emulate it for the target process
+        Some(kind) if fd_on_procfs(path.fd()) => match kind {
+            ProcSelfLeaf::Process => req.tgid().to_string().into_bytes(),
+            ProcSelfLeaf::Thread => format!("{}/task/{}", req.tgid(), req.pid()).into_bytes(),
+        },
+        // Regular path
+        _ => readlinkat(Some(path.fd().as_raw_fd()), "")?
+            .as_bytes()
+            .to_vec(),
+    };
+    let write_len = result_bytes.len().min(bufsiz);
+
+    mem.write_bytes(buf_ptr, &result_bytes[..write_len])?;
+
+    Ok(NotifiedSyscallResult::Int(write_len as i64))
+}
+
+enum ProcSelfLeaf {
+    /// `/proc/self`, which resolves to the caller's thread-group id.
+    Process,
+    /// `/proc/thread-self`, which resolves to `<tgid>/task/<tid>`.
+    Thread,
+}
+
+fn proc_self_leaf_kind(path: &Path) -> Option<ProcSelfLeaf> {
+    match path.components().next_back()? {
+        std::path::Component::Normal(name) if name == "self" => Some(ProcSelfLeaf::Process),
+        std::path::Component::Normal(name) if name == "thread-self" => Some(ProcSelfLeaf::Thread),
+        _ => None,
+    }
+}
+
+/// Returns whether `fd` resides on a `proc` filesystem, used to distinguish the
+/// real `/proc/self` magic link from an unrelated symlink literally named `self`.
+fn fd_on_procfs(fd: BorrowedFd<'_>) -> bool {
+    nix::sys::statfs::fstatfs(&fd)
+        .map(|s| s.filesystem_type() == nix::sys::statfs::PROC_SUPER_MAGIC)
+        .unwrap_or(false)
 }
 
 fn handle_execveat<C: SeccompContext, Ugid: UidGidRAII>(
@@ -1984,6 +2086,12 @@ mod tests {
 
         fn push_arg<T: FakeSeccompArg>(&mut self, value: T) -> &mut Self {
             self.args.push(value.as_u64());
+            self
+        }
+
+        fn set_target(&mut self, pid: u32, tgid: u32) -> &mut Self {
+            self.pid = pid;
+            self.tgid = tgid;
             self
         }
 
@@ -5671,14 +5779,361 @@ mod tests {
     }
 
     #[test]
-    fn readlink_returns_placeholder_value() {
-        let ruleset = RuleSet::default();
+    fn readlink_absolute_symlink_writes_target() {
+        let dir = tempdir().unwrap();
+        let target_path = dir.path().join("target-file");
+        File::create(&target_path).unwrap();
+        let link_path = dir.path().join("link");
+        symlink(&target_path, &link_path).unwrap();
+
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::READ);
+        let link_cstr = CString::new(link_path.as_os_str().as_bytes()).unwrap();
+        let expected = target_path.as_os_str().as_bytes();
+        let mut buf = vec![0u8; 256];
+
         let mut req = FakeSeccompReq::new(libc::SYS_readlink as i32);
-        req.push_arg(0).push_arg(0).push_arg(0);
+        req.push_arg(link_cstr.as_ptr())
+            .push_arg(buf.as_mut_ptr() as usize)
+            .push_arg(buf.len());
 
         match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
-            Ok(NotifiedSyscallResult::Int(val)) => assert_eq!(val, 42),
-            other => panic!("expected Int(42), got {:?}", other),
+            Ok(NotifiedSyscallResult::Int(val)) => {
+                assert_eq!(val as usize, expected.len());
+                assert_eq!(&buf[..expected.len()], expected);
+                // readlink does not NUL-terminate, so untouched bytes stay zero.
+                assert_eq!(buf[expected.len()], 0);
+            }
+            other => panic!("expected Int, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn readlinkat_relative_symlink_writes_target() {
+        let dir = tempdir().unwrap();
+        let target_path = dir.path().join("target-file");
+        File::create(&target_path).unwrap();
+        let link_path = dir.path().join("link");
+        symlink(&target_path, &link_path).unwrap();
+
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::READ);
+        let dir_file = File::open(dir.path()).unwrap();
+        let dirfd = dir_file.as_raw_fd();
+        let rel_cstr = CString::new("link").unwrap();
+        let expected = target_path.as_os_str().as_bytes();
+        let mut buf = vec![0u8; 256];
+
+        let mut req = FakeSeccompReq::new(libc::SYS_readlinkat as i32);
+        req.push_arg(dirfd)
+            .push_arg(rel_cstr.as_ptr())
+            .push_arg(buf.as_mut_ptr() as usize)
+            .push_arg(buf.len());
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+            Ok(NotifiedSyscallResult::Int(val)) => {
+                assert_eq!(val as usize, expected.len());
+                assert_eq!(&buf[..expected.len()], expected);
+            }
+            other => panic!("expected Int, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn readlink_truncates_to_bufsiz() {
+        let dir = tempdir().unwrap();
+        let target_path = dir.path().join("target-file");
+        File::create(&target_path).unwrap();
+        let link_path = dir.path().join("link");
+        symlink(&target_path, &link_path).unwrap();
+
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::READ);
+        let link_cstr = CString::new(link_path.as_os_str().as_bytes()).unwrap();
+        let expected = target_path.as_os_str().as_bytes();
+        // Buffer smaller than the link target: readlink truncates silently.
+        let mut buf = vec![0xffu8; 4];
+
+        let mut req = FakeSeccompReq::new(libc::SYS_readlink as i32);
+        req.push_arg(link_cstr.as_ptr())
+            .push_arg(buf.as_mut_ptr() as usize)
+            .push_arg(buf.len());
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+            Ok(NotifiedSyscallResult::Int(val)) => {
+                assert_eq!(val as usize, buf.len());
+                assert_eq!(&buf[..], &expected[..buf.len()]);
+            }
+            other => panic!("expected Int, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn readlink_zero_bufsiz_returns_einval() {
+        let ruleset = RuleSet::default();
+        let mut req = FakeSeccompReq::new(libc::SYS_readlink as i32);
+        req.push_arg(0).push_arg(0).push_arg(0usize);
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EINVAL),
+            other => panic!("expected EINVAL, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn readlink_non_symlink_returns_einval() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("regular");
+        File::create(&file_path).unwrap();
+
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::READ);
+        let file_cstr = CString::new(file_path.as_os_str().as_bytes()).unwrap();
+        let mut buf = vec![0u8; 256];
+
+        let mut req = FakeSeccompReq::new(libc::SYS_readlink as i32);
+        req.push_arg(file_cstr.as_ptr())
+            .push_arg(buf.as_mut_ptr() as usize)
+            .push_arg(buf.len());
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EINVAL),
+            other => panic!("expected EINVAL, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn readlink_allowed_path_sets_eid_guard() {
+        let dir = tempdir().unwrap();
+        let target_path = dir.path().join("target-file");
+        File::create(&target_path).unwrap();
+        let link_path = dir.path().join("link");
+        symlink(&target_path, &link_path).unwrap();
+
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::READ);
+        let link_cstr = CString::new(link_path.as_os_str().as_bytes()).unwrap();
+        let mut buf = vec![0u8; 256];
+
+        let mut req = FakeSeccompReq::new(libc::SYS_readlink as i32);
+        req.push_arg(link_cstr.as_ptr())
+            .push_arg(buf.as_mut_ptr() as usize)
+            .push_arg(buf.len());
+
+        expect_eid_guard(&req, &ruleset);
+    }
+
+    #[test]
+    fn readlink_invalid_notification_returns_error() {
+        let dir = tempdir().unwrap();
+        let target_path = dir.path().join("target-file");
+        File::create(&target_path).unwrap();
+        let link_path = dir.path().join("link");
+        symlink(&target_path, &link_path).unwrap();
+
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::READ);
+        let link_cstr = CString::new(link_path.as_os_str().as_bytes()).unwrap();
+        let mut buf = vec![0u8; 256];
+
+        let mut req = FakeSeccompReq::new(libc::SYS_readlink as i32);
+        req.push_arg(link_cstr.as_ptr())
+            .push_arg(buf.as_mut_ptr() as usize)
+            .push_arg(buf.len())
+            .deny_validation();
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM from invalid notification, got {:?}", other),
+        }
+        // The target buffer must be left untouched when the notification is stale.
+        assert!(buf.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn readlink_translates_proc_self_magic_link() {
+        // This just tests /proc/self/exe for the monitor itself
+        let ruleset = allow_ruleset(vec![Path::new("/proc")], Permissions::READ);
+        let path_cstr = CString::new("/proc/self/exe").unwrap();
+        let expected = fs::read_link("/proc/self/exe").unwrap();
+        let expected_bytes = expected.as_os_str().as_bytes();
+        let mut buf = vec![0u8; 4096];
+
+        let mut req = FakeSeccompReq::new(libc::SYS_readlink as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg(buf.as_mut_ptr() as usize)
+            .push_arg(buf.len());
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+            Ok(NotifiedSyscallResult::Int(val)) => {
+                assert_eq!(val as usize, expected_bytes.len());
+                assert_eq!(&buf[..expected_bytes.len()], expected_bytes);
+            }
+            other => panic!("expected Int, got {:?}", other),
+        }
+    }
+
+    /// Forks a child that changes to `dir` and then blocks forever in `pause`.
+    fn fork_paused_child_in(dir: &Path) -> nix::unistd::Pid {
+        let dir_c = CString::new(dir.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the child only calls chdir/pause/_exit (async-signal-safe) and
+        // never unwinds back into the multi-threaded test harness.
+        match unsafe { nix::unistd::fork() }.expect("fork paused child") {
+            nix::unistd::ForkResult::Child => unsafe {
+                if libc::chdir(dir_c.as_ptr()) == 0 {
+                    loop {
+                        libc::pause();
+                    }
+                }
+                libc::_exit(1);
+            },
+            nix::unistd::ForkResult::Parent { child } => child,
+        }
+    }
+
+    /// Spins until `child`'s cwd is `expected`, so the readlink emulation
+    /// observes the child after its `chdir` has taken effect.
+    fn wait_until_cwd(child: nix::unistd::Pid, expected: &Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let link = format!("/proc/{}/cwd", child.as_raw());
+        loop {
+            if fs::read_link(&link).ok().as_deref() == Some(expected) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child {} never entered cwd {:?}",
+                child,
+                expected
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn kill_and_reap(child: nix::unistd::Pid) {
+        let _ = nix::sys::signal::kill(child, nix::sys::signal::Signal::SIGKILL);
+        let _ = nix::sys::wait::waitpid(child, None);
+    }
+
+    /// Runs `readlink(magic_link)` emulation against a paused child process
+    fn assert_readlink_as_paused_child(
+        magic_link: &str,
+        expected: impl FnOnce(u32, &Path) -> Vec<u8>,
+    ) {
+        let child_dir = tempdir().unwrap();
+        let child_path = fs::canonicalize(child_dir.path()).unwrap();
+
+        // NOTE: This buffer should be constructed before the fork
+        let path_bytes = CString::new(magic_link).unwrap().into_bytes_with_nul();
+        let path_ptr = path_bytes.as_ptr() as u64;
+        let mut buf = vec![0u8; 4096];
+        let buf_ptr = buf.as_mut_ptr() as u64;
+
+        let child = fork_paused_child_in(&child_path);
+        let child_id = child.as_raw() as u32;
+
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            wait_until_cwd(child, &child_path);
+
+            let ruleset = allow_ruleset(
+                vec![Path::new("/proc"), child_path.as_path()],
+                Permissions::READ,
+            );
+            let want = expected(child_id, &child_path);
+
+            let mut req = FakeSeccompReq::new(libc::SYS_readlink as i32);
+            req.push_arg(path_ptr)
+                .push_arg(buf_ptr)
+                .push_arg(buf.len())
+                .set_target(child_id, child_id);
+
+            let written = match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+                Ok(NotifiedSyscallResult::Int(val)) => val as usize,
+                other => panic!("expected Int for {magic_link}, got {:?}", other),
+            };
+            assert_eq!(written, want.len(), "wrong length for {magic_link}");
+
+            // The write landed in the child's memory (copy-on-write), so read it
+            // back from there rather than from the parent's buffer.
+            let readback =
+                copy_process_bytes(child_id, buf_ptr, written).expect("read child buffer");
+            assert_eq!(
+                readback, want,
+                "readlink({magic_link}) did not resolve against the target pid"
+            );
+        }));
+
+        kill_and_reap(child);
+        outcome.unwrap();
+    }
+
+    #[test]
+    fn readlink_proc_self_cwd_resolves_against_target_pid() {
+        assert_readlink_as_paused_child("/proc/self/cwd", |_id, cwd| {
+            cwd.as_os_str().as_bytes().to_vec()
+        });
+    }
+
+    #[test]
+    fn readlink_proc_thread_self_cwd_resolves_against_target_pid() {
+        assert_readlink_as_paused_child("/proc/thread-self/cwd", |_id, cwd| {
+            cwd.as_os_str().as_bytes().to_vec()
+        });
+    }
+
+    #[test]
+    fn readlink_bare_proc_self_returns_target_pid() {
+        // The child is single-threaded, so its tgid equals its pid.
+        assert_readlink_as_paused_child("/proc/self", |id, _cwd| id.to_string().into_bytes());
+    }
+
+    #[test]
+    fn readlink_bare_proc_thread_self_returns_target_thread() {
+        assert_readlink_as_paused_child("/proc/thread-self", |id, _cwd| {
+            format!("{id}/task/{id}").into_bytes()
+        });
+    }
+
+    #[test]
+    fn readlink_non_procfs_self_symlink_is_not_translated() {
+        // A real symlink literally named `self` off procfs must be read as-is,
+        // never rewritten to a pid.
+        let dir = tempdir().unwrap();
+        let link_path = dir.path().join("self");
+        symlink("regular-target", &link_path).unwrap();
+
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::READ);
+        let link_cstr = CString::new(link_path.as_os_str().as_bytes()).unwrap();
+        let mut buf = vec![0u8; 256];
+
+        let mut req = FakeSeccompReq::new(libc::SYS_readlink as i32);
+        req.push_arg(link_cstr.as_ptr())
+            .push_arg(buf.as_mut_ptr() as usize)
+            .push_arg(buf.len());
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+            Ok(NotifiedSyscallResult::Int(val)) => {
+                let val = val as usize;
+                assert_eq!(&buf[..val], b"regular-target");
+            }
+            other => panic!("expected Int, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn readlink_denied_path_returns_eperm() {
+        let dir = tempdir().unwrap();
+        let target_path = dir.path().join("target-file");
+        File::create(&target_path).unwrap();
+        let link_path = dir.path().join("link");
+        symlink(&target_path, &link_path).unwrap();
+
+        let ruleset = RuleSet::default();
+        let link_cstr = CString::new(link_path.as_os_str().as_bytes()).unwrap();
+        let mut buf = vec![0u8; 256];
+
+        let mut req = FakeSeccompReq::new(libc::SYS_readlink as i32);
+        req.push_arg(link_cstr.as_ptr())
+            .push_arg(buf.as_mut_ptr() as usize)
+            .push_arg(buf.len());
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {:?}", other),
         }
     }
 }
