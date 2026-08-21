@@ -183,7 +183,10 @@ fn main() -> Result<()> {
         if let Some(path) = args.output_rule_file {
             policy.set_exporter(FileRuleExporter::new(path));
         }
-        start_monitoring(notif_fd, policy, exec_state.clone());
+        let target_tty = prompt_runtime
+            .target_tty()
+            .with_context(|| "Failed to retain target controlling tty")?;
+        start_monitoring(notif_fd, policy, exec_state.clone(), Some(target_tty));
 
         let proxy = prompt_runtime
             .into_proxy(child, trace_status)
@@ -207,7 +210,7 @@ fn main() -> Result<()> {
         } else {
             None
         };
-        start_monitoring(notif_fd, ruleset.clone(), exec_state.clone());
+        start_monitoring(notif_fd, ruleset.clone(), exec_state.clone(), None);
 
         // Let the child do exec
         uxsock_parent.ping()?;

@@ -21,7 +21,7 @@ use libseccomp::{ScmpNotifRespFlags, notify_id_valid};
 use log::{debug, error, trace, warn};
 use nix::errno::Errno;
 use nix::fcntl::{AtFlags, OFlag, open, readlinkat};
-use nix::sys::stat::{FchmodatFlags, Mode, fstat};
+use nix::sys::stat::{FchmodatFlags, Mode, fstat, makedev};
 use nix::unistd::{AccessFlags, Gid, Uid, faccessat, fchownat, truncate};
 use nix::{NixPath, unistd};
 use std::collections::HashSet;
@@ -139,14 +139,15 @@ pub fn start_monitoring(
     notif_fd: OwnedFd,
     policy: impl Policy + 'static,
     exec_state: Option<ExecRewriteState>,
+    target_tty: Option<OwnedFd>,
 ) {
     let _ = std::thread::spawn(move || {
         if is_self_ugid_switchable().expect("Failed to test uid/gid switchability") {
             debug!("The monitor thread can switch its effective uid/gid");
-            start_monitoring_inner::<EffectiveUidGid>(notif_fd, policy, exec_state);
+            start_monitoring_inner::<EffectiveUidGid>(notif_fd, policy, exec_state, target_tty);
         } else {
             debug!("The monitor thread cannot switch its effective uid/gid");
-            start_monitoring_inner::<UgidNoOp>(notif_fd, policy, exec_state);
+            start_monitoring_inner::<UgidNoOp>(notif_fd, policy, exec_state, target_tty);
         }
     });
 }
@@ -155,6 +156,7 @@ fn start_monitoring_inner<U: UidGidRAII>(
     notif_fd: OwnedFd,
     policy: impl Policy,
     exec_state: Option<ExecRewriteState>,
+    target_tty: Option<OwnedFd>,
 ) {
     let memory_warning_shown = Mutex::new(HashSet::<u32>::new());
     monitor_seccomp_notifications(notif_fd.as_fd(), |req| {
@@ -192,6 +194,7 @@ fn start_monitoring_inner<U: UidGidRAII>(
             &req,
             &policy,
             exec_state.as_ref(),
+            target_tty.as_ref().map(AsFd::as_fd),
         );
 
         // If the emulated system call needs to return a FD, inject the result FD and send it to the target atomically.
@@ -691,6 +694,7 @@ fn handle_path_syscall_with_exec<C: SeccompContext, Ugid: UidGidRAII>(
     req: C,
     policy: &impl Policy,
     exec_state: Option<&ExecRewriteState>,
+    target_tty: Option<BorrowedFd<'_>>,
 ) -> SysResult<NotifiedSyscallResult> {
     debug!(
         "handling syscall {:?}",
@@ -1401,6 +1405,7 @@ fn handle_path_syscall_with_exec<C: SeccompContext, Ugid: UidGidRAII>(
                 pathname_ptr,
                 oflags,
                 mode,
+                target_tty,
             )?;
             Ok(NotifiedSyscallResult::Fd(fd))
         }
@@ -1411,7 +1416,8 @@ fn handle_path_syscall_with_exec<C: SeccompContext, Ugid: UidGidRAII>(
             let pathname_ptr = req.arg(1);
             let oflags = nix::fcntl::OFlag::from_bits_retain(req.arg(2) as i32);
             let mode = nix::sys::stat::Mode::from_bits_retain(req.arg(3) as u32);
-            let fd = handle_open::<_, Ugid>(req, policy, dirfd, pathname_ptr, oflags, mode)?;
+            let fd =
+                handle_open::<_, Ugid>(req, policy, dirfd, pathname_ptr, oflags, mode, target_tty)?;
             Ok(NotifiedSyscallResult::Fd(fd))
         }
         // This syscall is implemented but not monitored yet, since we monitor
@@ -1824,6 +1830,14 @@ fn handle_mknod<C: SeccompContext, Ugid: UidGidRAII>(
     mode: libc::mode_t,
     dev: libc::dev_t,
 ) -> SysResult<NotifiedSyscallResult> {
+    if mode & libc::S_IFMT == libc::S_IFCHR
+        && is_protected_tty_device(dev, current_controlling_terminal_device())
+    {
+        // Opening either a 5:0 /dev/tty alias or the monitor's underlying tty
+        // device would expose the monitor's controlling terminal.
+        return Err(SyscallError::Errno(Errno::EPERM));
+    }
+
     let (new_parent, name) = resolve_parent_at_for_create(&req, dirfd, pathname_ptr)
         .with_context(|| "Failed to resolve parent path for mknod/mknodat")?;
 
@@ -1846,6 +1860,27 @@ fn handle_mknod<C: SeccompContext, Ugid: UidGidRAII>(
     })
 }
 
+fn current_controlling_terminal_device() -> Option<libc::dev_t> {
+    let fd = open(
+        "/dev/tty",
+        OFlag::O_RDONLY | OFlag::O_NOCTTY | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    // SAFETY: open returned a fresh descriptor owned by this process.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut device: libc::c_uint = 0;
+    // SAFETY: TIOCGDEV writes an unsigned device number to the valid pointer.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCGDEV, &mut device) } != 0 {
+        return None;
+    }
+    Some(device.into())
+}
+
+fn is_protected_tty_device(device: libc::dev_t, controlling_terminal: Option<libc::dev_t>) -> bool {
+    device == makedev(5, 0) || controlling_terminal == Some(device)
+}
+
 fn handle_open<C: SeccompContext, Ugid: UidGidRAII>(
     req: C,
     policy: &impl Policy,
@@ -1853,6 +1888,7 @@ fn handle_open<C: SeccompContext, Ugid: UidGidRAII>(
     pathname_ptr: u64,
     oflags: nix::fcntl::OFlag,
     mode: nix::sys::stat::Mode,
+    target_tty: Option<BorrowedFd<'_>>,
 ) -> Result<OwnedFd, SyscallError> {
     const ALLOWED_FLAGS: i32 = libc::O_APPEND
         | libc::O_ASYNC
@@ -1902,6 +1938,7 @@ fn handle_open<C: SeccompContext, Ugid: UidGidRAII>(
         pathname_ptr,
         oflags,
         mode,
+        target_tty,
     ) {
         Err(SyscallError::Errno(Errno::ENOENT)) if oflags.contains(nix::fcntl::OFlag::O_CREAT) => {
             match create_path::<_, Ugid>(&req, policy, dirfd, pathname_ptr, oflags, mode) {
@@ -1915,6 +1952,7 @@ fn handle_open<C: SeccompContext, Ugid: UidGidRAII>(
                     pathname_ptr,
                     oflags,
                     mode,
+                    target_tty,
                 ),
                 other => other,
             }
@@ -1933,6 +1971,7 @@ fn open_existing_path<C: SeccompContext, Ugid: UidGidRAII>(
     pathname_ptr: u64,
     oflags: nix::fcntl::OFlag,
     mode: nix::sys::stat::Mode,
+    target_tty: Option<BorrowedFd<'_>>,
 ) -> Result<OwnedFd, SyscallError> {
     let path = resolve_path_at_with_flags(req, dirfd, pathname_ptr, resolution_flag as u64);
 
@@ -1953,7 +1992,28 @@ fn open_existing_path<C: SeccompContext, Ugid: UidGidRAII>(
     let _ugid_guard = Ugid::set_eid_of(req.pid())?;
     req.validate()?;
 
-    let fd = nix::fcntl::openat(None, path.path(), oflags, mode)?;
+    let fd = if target_tty.is_some()
+        && path
+            .destination()
+            .is_ok_and(|destination| destination == Path::new("/dev/tty"))
+    {
+        // TODO: This also redirects an O_PATH descriptor for /dev/tty that was
+        // received from another process, while a separate 5:0 device node made
+        // outside the sandbox is not recognized. Both cases are very rare.
+        let target_tty = target_tty.expect("target_tty was checked above");
+        let target_tty_path = PathBuf::from(format!("/proc/self/fd/{}", target_tty.as_raw_fd()));
+        // The procfs descriptor is a trusted magic link to the retained pty.
+        // Strip O_NOFOLLOW so it has the semantics of opening the original
+        // non-symlink /dev/tty device node.
+        nix::fcntl::openat(
+            None,
+            target_tty_path.as_path(),
+            oflags & !OFlag::O_NOFOLLOW,
+            mode,
+        )?
+    } else {
+        nix::fcntl::openat(None, path.path(), oflags, mode)?
+    };
 
     // SAFETY: fd is obtained from a successful nix::fcntl::openat call
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
@@ -2086,7 +2146,7 @@ mod tests {
         req: C,
         policy: &impl Policy,
     ) -> SysResult<NotifiedSyscallResult> {
-        handle_path_syscall_with_exec::<C, Ugid>(req, policy, None)
+        handle_path_syscall_with_exec::<C, Ugid>(req, policy, None, None)
     }
 
     #[derive(Debug, Clone)]
@@ -4748,6 +4808,33 @@ mod tests {
     }
 
     #[test]
+    fn interactive_open_dev_tty_opens_target_tty() {
+        let pty_pair = crate::terminal::open_pty_pair().unwrap();
+        let ruleset = allow_ruleset(vec![Path::new("/dev/tty")], Permissions::READ);
+        let path_cstr = CString::new("/dev/tty").unwrap();
+        let mut req = FakeSeccompReq::new(libc::SYS_open as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg((libc::O_RDONLY | libc::O_NOFOLLOW) as u64)
+            .push_arg(0u64);
+
+        let result = handle_path_syscall_with_exec::<_, UgidNoOp>(
+            &req,
+            &ruleset,
+            None,
+            Some(pty_pair.slave.as_fd()),
+        )
+        .unwrap();
+        let NotifiedSyscallResult::Fd(fd) = result else {
+            panic!("Expected Fd result, got {result:?}");
+        };
+
+        assert_eq!(
+            fstat(fd.as_raw_fd()).unwrap().st_rdev,
+            fstat(pty_pair.slave.as_raw_fd()).unwrap().st_rdev
+        );
+    }
+
+    #[test]
     fn open_denied_path_returns_eperm() {
         let tmp = NamedTempFile::new().unwrap();
         let path = tmp.path().to_path_buf();
@@ -5773,6 +5860,42 @@ mod tests {
             other => panic!("expected EPERM, got {:?}", other),
         }
         assert!(!fifo_path.exists());
+    }
+
+    #[test]
+    fn mknod_dev_tty_device_returns_eperm() {
+        let dir = tempdir().unwrap();
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let tty_path = dir.path().join("tty");
+        let path_cstr = CString::new(tty_path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_mknod as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg(libc::S_IFCHR | 0o600)
+            .push_arg(makedev(5, 0));
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {other:?}"),
+        }
+        assert!(!tty_path.exists());
+    }
+
+    #[test]
+    fn protected_tty_devices_include_alias_and_controlling_terminal() {
+        let controlling_terminal = makedev(136, 42);
+        assert!(is_protected_tty_device(
+            makedev(5, 0),
+            Some(controlling_terminal)
+        ));
+        assert!(is_protected_tty_device(
+            controlling_terminal,
+            Some(controlling_terminal)
+        ));
+        assert!(!is_protected_tty_device(
+            makedev(136, 43),
+            Some(controlling_terminal)
+        ));
     }
 
     #[test]

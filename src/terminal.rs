@@ -258,6 +258,16 @@ impl TerminalPromptRuntime {
         ProxyPrompt::new(self.prompt_tx.clone(), self.global_decision.clone())
     }
 
+    /// Duplicate the pty slave used as the target's controlling terminal.
+    pub fn target_tty(&self) -> Result<OwnedFd> {
+        self.pty_pair
+            .as_ref()
+            .context("terminal prompt runtime has no pty pair")?
+            .slave
+            .try_clone()
+            .context("failed to duplicate target tty")
+    }
+
     /// Configure the child side of the runtime after fork and before sandbox setup.
     pub fn setup_child(&mut self) -> Result<()> {
         let pty_pair = self
