@@ -190,7 +190,7 @@ fn run_interactive_until_target_prompt_with_delay(
                 answered_target = true;
             } else {
                 master
-                    .write_all(b"1\n")
+                    .write_all(b"a\n")
                     .expect("answer preliminary interactive prompt");
             }
             answered_until = transcript.len();
@@ -280,7 +280,7 @@ fn run_interactive_shell_command(mut command: Command, shell_command: &[u8]) -> 
         let new_transcript = String::from_utf8_lossy(&transcript[answered_until..]);
         if new_transcript.contains("Cage Box: access requested") {
             std::thread::sleep(Duration::from_millis(500));
-            master.write_all(b"1\n").expect("answer interactive prompt");
+            master.write_all(b"a\n").expect("answer interactive prompt");
             answered_until = transcript.len();
         }
 
@@ -426,7 +426,9 @@ fn integration_interactive_prompt_allows_access_under_pty() {
             if !answered
                 && String::from_utf8_lossy(&transcript).contains("Cage Box: access requested")
             {
-                master.write_all(b"6\n").expect("answer interactive prompt");
+                master
+                    .write_all(b"af\n")
+                    .expect("answer interactive prompt");
                 answered = true;
             }
         }
@@ -467,7 +469,7 @@ fn integration_interactive_runtime_execve_allows_after_prompt() {
         ]);
 
         let (status, transcript, answered) =
-            run_interactive_until_target_prompt(command, "true", b"1\n");
+            run_interactive_until_target_prompt(command, "true", b"a\n");
         assert!(answered, "execute prompt was not shown: {transcript}");
         assert!(
             status.success(),
@@ -503,7 +505,7 @@ fn integration_interactive_runtime_execve_allow_all_future_does_not_warn_organic
         ]);
 
         let (status, transcript, answered) =
-            run_interactive_until_target_prompt(command, "true", b"6\n");
+            run_interactive_until_target_prompt(command, "true", b"af\n");
         assert!(answered, "execute prompt was not shown: {transcript}");
         assert!(
             status.success(),
@@ -550,7 +552,7 @@ fn integration_interactive_restarted_execve_does_not_warn_organic_execveat() {
         let (status, transcript, answered) = run_interactive_until_target_prompt_with_delay(
             command,
             "true",
-            b"6\n",
+            b"af\n",
             Duration::from_millis(500),
         );
         assert!(answered, "execute prompt was not shown: {transcript}");
@@ -596,7 +598,7 @@ fn integration_interactive_runtime_execve_denies_after_prompt() {
         ]);
 
         let (status, transcript, answered) =
-            run_interactive_until_target_prompt(command, "true", b"4\n");
+            run_interactive_until_target_prompt(command, "true", b"d\n");
         assert!(answered, "execute prompt was not shown: {transcript}");
         assert!(
             !status.success(),
@@ -1483,7 +1485,7 @@ fn integration_interactive_executes_shebang_script() {
             script.to_str().unwrap(),
         ]);
         let (status, transcript, _) =
-            run_interactive_until_target_prompt(command, "no-such-prompt", b"1\n");
+            run_interactive_until_target_prompt(command, "no-such-prompt", b"a\n");
 
         assert!(status.success(), "interactive script failed: {transcript}");
         assert!(

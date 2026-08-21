@@ -23,8 +23,12 @@ use std::sync::{Arc, Mutex, mpsc};
 /// A user's decision for a requested sandbox access.
 #[derive(Debug, Clone)]
 pub enum Decision {
+    /// Allow only the current access without adding a persistent rule.
+    AllowOnce,
     /// Allow the request by adding the contained rule.
     Allow(Rule),
+    /// Deny only the current access without caching the denial.
+    DenyOnce,
     /// Deny the request for the contained path and permissions.
     Deny(PathBuf, Permissions),
 }
@@ -206,11 +210,13 @@ impl<P: UserPrompt> Policy for InteractivePolicy<P> {
         let mut state = self.state.lock().unwrap();
 
         match decision {
+            Decision::AllowOnce => true,
             Decision::Allow(rule) => {
                 state.dynamic_rules.rules.push(rule);
                 self.export_rules(&state);
                 true
             }
+            Decision::DenyOnce => false,
             Decision::Deny(p, perms) => {
                 state.denied_cache.insert((p, perms));
                 false
@@ -308,6 +314,43 @@ mod tests {
 
         // Second call should NOT trigger prompt (dynamic rule used)
         assert!(policy.allows_path(&fd_path, Permissions::READ));
+    }
+
+    #[test]
+    fn test_prompt_allow_once_does_not_add_rule() {
+        let temp = tempfile::tempdir().unwrap();
+        let file_path = temp.path().join("allow-once.txt");
+        std::fs::write(&file_path, "content").unwrap();
+
+        let base_rules = RuleSet::default();
+        let prompt = FakePrompt::new(vec![
+            Decision::AllowOnce,
+            Decision::Deny(file_path.clone(), Permissions::READ),
+        ]);
+        let asked_paths = prompt.asked_paths.clone();
+        let policy = InteractivePolicy::new(base_rules, prompt);
+        let fd_path = fd_path(&file_path);
+
+        assert!(policy.allows_path(&fd_path, Permissions::READ));
+        assert!(!policy.allows_path(&fd_path, Permissions::READ));
+        assert_eq!(asked_paths.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_prompt_deny_once_does_not_update_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let file_path = temp.path().join("deny-once.txt");
+        std::fs::write(&file_path, "content").unwrap();
+
+        let base_rules = RuleSet::default();
+        let prompt = FakePrompt::new(vec![Decision::DenyOnce, Decision::AllowOnce]);
+        let asked_paths = prompt.asked_paths.clone();
+        let policy = InteractivePolicy::new(base_rules, prompt);
+        let fd_path = fd_path(&file_path);
+
+        assert!(!policy.allows_path(&fd_path, Permissions::READ));
+        assert!(policy.allows_path(&fd_path, Permissions::READ));
+        assert_eq!(asked_paths.lock().unwrap().len(), 2);
     }
 
     #[test]

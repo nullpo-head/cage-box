@@ -38,6 +38,11 @@ use std::time::{Duration, Instant};
 const BUF_SIZE: usize = 8192;
 /// Maximum time to wait for a partially emitted escape sequence before a prompt.
 const PROMPT_ESCAPE_TIMEOUT: Duration = Duration::from_millis(40);
+/// Maximum time to wait for the rest of an input escape sequence.
+const PROMPT_INPUT_ESCAPE_TIMEOUT_MS: i32 = 40;
+/// Maximum input bytes retained by the prompt line editor.
+const MAX_PROMPT_INPUT_LEN: usize = 1024;
+
 /// Delay before asking the target TUI to redraw after a Cage Box prompt.
 const SIGWINCH_DEBOUNCE_DELAY: Duration = Duration::from_millis(10);
 /// Poll timeout for the proxy loop, in milliseconds.
@@ -60,8 +65,12 @@ const C0_VT: u8 = 0x0b;
 const C0_FF: u8 = 0x0c;
 /// ECMA-48 C0 `CR`, carriage return. See ECMA-48 8.3.15.
 const C0_CR: u8 = 0x0d;
+/// Terminal Ctrl-W, used to erase the previous word.
+const CTRL_W: u8 = 0x17;
 /// ECMA-48 C0 `ESC`, the 7-bit escape introducer. See ECMA-48 8.3.27.
 const C0_ESC: u8 = 0x1b;
+/// ASCII `DEL`, commonly emitted by the terminal's Delete/Backspace key.
+const ASCII_DEL: u8 = 0x7f;
 /// ECMA-48 `ST` final byte after ESC inside control strings. See ECMA-48 8.3.143.
 const ST_FINAL: u8 = b'\\';
 /// First byte in the ECMA-48 C1 control range. See ECMA-48 8.3.
@@ -584,48 +593,68 @@ impl PromptView {
                 return deny_result(request);
             }
 
-            let input = match tty.read_line() {
-                Ok(Some(input)) => input,
-                Ok(None) | Err(_) => return deny_result(request),
-            };
+            let input_prefix = self.input_prefix();
+            let selections = prompt_selections(&request.path);
+            let completion_selections = prompt_completion_selections(&request.path);
+            let input =
+                match tty.read_prompt_line(&input_prefix, &selections, &completion_selections) {
+                    Ok(Some(input)) => input,
+                    Ok(None) | Err(_) => return deny_result(request),
+                };
 
             match input.trim() {
                 "" => continue,
-                "1" | "a" => {
+                "1" | "oa" => {
                     return PromptResult {
-                        decision: Decision::Allow(Rule::Allow(request.perms, request.path.clone())),
+                        decision: Decision::AllowOnce,
                         global_decision: None,
                     };
                 }
-                "2" => {
+                input
+                    if input == "2"
+                        || input == "a"
+                        || input.starts_with("2@")
+                        || input.starts_with("a@") =>
+                {
+                    let permissions = match selected_permissions(input, &["2", "a"], request.perms)
+                    {
+                        Ok(permissions) => permissions,
+                        Err(message) => {
+                            let _ = tty.write_all(self.message(message).as_bytes());
+                            continue;
+                        }
+                    };
                     return PromptResult {
-                        decision: Decision::Allow(Rule::Allow(
-                            Permissions::all(),
-                            request.path.clone(),
-                        )),
+                        decision: Decision::Allow(Rule::Allow(permissions, request.path.clone())),
                         global_decision: None,
                     };
                 }
-                "3" | "p" => {
-                    if let Some(parent) = request.path.parent() {
-                        return PromptResult {
-                            decision: Decision::Allow(Rule::Allow(
-                                request.perms,
-                                parent.to_path_buf(),
-                            )),
-                            global_decision: None,
-                        };
-                    }
-                    let _ = tty.write_all(self.message("No parent directory.").as_bytes());
-                }
-                "4" | "d" => return deny_result(request),
-                "5" => {
+                "4" | "od" => {
                     return PromptResult {
-                        decision: Decision::Deny(request.path.clone(), Permissions::all()),
+                        decision: Decision::DenyOnce,
                         global_decision: None,
                     };
                 }
-                "6" => {
+                input
+                    if input == "5"
+                        || input == "d"
+                        || input.starts_with("5@")
+                        || input.starts_with("d@") =>
+                {
+                    let permissions = match selected_permissions(input, &["5", "d"], request.perms)
+                    {
+                        Ok(permissions) => permissions,
+                        Err(message) => {
+                            let _ = tty.write_all(self.message(message).as_bytes());
+                            continue;
+                        }
+                    };
+                    return PromptResult {
+                        decision: Decision::Deny(request.path.clone(), permissions),
+                        global_decision: None,
+                    };
+                }
+                "7" | "af" => {
                     return PromptResult {
                         decision: Decision::Allow(Rule::Allow(
                             Permissions::all(),
@@ -634,11 +663,47 @@ impl PromptView {
                         global_decision: Some(GlobalDecision::AllowAll),
                     };
                 }
-                "7" => {
+                "8" | "df" => {
                     return PromptResult {
                         decision: Decision::Deny(request.path.clone(), Permissions::all()),
                         global_decision: Some(GlobalDecision::DenyAll),
                     };
+                }
+                "3" | "aa" => {
+                    let _ = tty.write_all(self.message(
+                        "Enter an ancestor shortcut to allow, optionally followed by @r, @w, @x, or a combination (for example: aaf@rw).",
+                    ).as_bytes());
+                }
+                "6" | "da" => {
+                    let _ = tty.write_all(self.message(
+                        "Enter an ancestor shortcut to deny, optionally followed by @r, @w, @x, or a combination (for example: daf@rw).",
+                    ).as_bytes());
+                }
+                input if input.starts_with("6") || input.starts_with("da") => {
+                    let selection = if input.starts_with("6") {
+                        input[1..].trim()
+                    } else {
+                        input[2..].trim()
+                    };
+                    match ancestor_decision(request, selection, false) {
+                        Ok(result) => return result,
+                        Err(message) => {
+                            let _ = tty.write_all(self.message(message).as_bytes());
+                        }
+                    }
+                }
+                input if input.starts_with("3") || input.starts_with("aa") => {
+                    let selection = if input.starts_with("3") {
+                        input[1..].trim()
+                    } else {
+                        input[2..].trim()
+                    };
+                    match ancestor_decision(request, selection, true) {
+                        Ok(result) => return result,
+                        Err(message) => {
+                            let _ = tty.write_all(self.message(message).as_bytes());
+                        }
+                    }
                 }
                 _ => {
                     let _ =
@@ -671,25 +736,80 @@ impl PromptView {
             "New File"
         };
         let path = safe_path(&request.path);
+        let ancestor_menu = self.ancestor_menu(&request.path, request.perms);
+        let allow_once_key = self.menu_key("1", "oa");
+        let allow_path_key = self.menu_key("2", "a");
+        let allow_ancestor_key = self.menu_key("3", "aa");
+        let deny_once_key = self.menu_key("4", "od");
+        let deny_path_key = self.menu_key("5", "d");
+        let deny_ancestor_key = self.menu_key("6", "da");
+        let allow_all_key = self.menu_key("7", "af");
+        let deny_all_key = self.menu_key("8", "df");
 
         format!(
             "{RESET_STYLE}{DISABLE_BRACKETED_PASTE}{SHOW_CURSOR}\r\n\r\
 {top}\r\n\
 {line}Cage Box: access requested for {path} ({path_kind}, {perms}).\r\n\
-{line}1. [a]llow this path with requested permissions\r\n\
-{line}2. allow all permissions for this path\r\n\
-{line}3. allow [p]arent directory with requested permissions\r\n\
-{line}4. [d]eny this access\r\n\
-{line}5. deny all permissions for this path\r\n\
-{line}6. allow all future accesses\r\n\
-{line}7. deny all future accesses\r\n\
+{line}{allow_once_key} allow once with requested permissions (this access only)\r\n\
+{line}{allow_path_key} allow path [@rwx]\r\n\
+{line}{allow_ancestor_key} allow ancestor (use aa<shortcut>[@rwx])\r\n\
+{line}{deny_once_key} deny once\r\n\
+{line}{deny_path_key} deny path [@rwx]\r\n\
+{line}{deny_ancestor_key} deny ancestor (use da<shortcut>[@rwx])\r\n\
+{line}{allow_all_key} allow all future accesses to all files\r\n\
+{line}{deny_all_key} deny all future accesses to all files\r\n\
+{ancestor_menu}\
 {line}\r\n",
             top = self.top_border(),
             line = self.line_prefix(),
             path = path,
             path_kind = path_kind,
             perms = request.perms,
+            allow_once_key = allow_once_key,
+            allow_path_key = allow_path_key,
+            allow_ancestor_key = allow_ancestor_key,
+            deny_once_key = deny_once_key,
+            deny_path_key = deny_path_key,
+            deny_ancestor_key = deny_ancestor_key,
+            allow_all_key = allow_all_key,
+            deny_all_key = deny_all_key,
+            ancestor_menu = ancestor_menu,
         )
+    }
+
+    fn menu_key(&self, number: &str, shortcut: &str) -> String {
+        const RESET_STYLE: &str = "\x1b[0m";
+        const MENU_KEY_COLOR: &str = "\x1b[1;33m";
+
+        if self.color {
+            format!(
+                "{MENU_KEY_COLOR}{number}{RESET_STYLE} [{MENU_KEY_COLOR}{shortcut}{RESET_STYLE}]"
+            )
+        } else {
+            format!("{number} [{shortcut}]")
+        }
+    }
+
+    fn ancestor_menu(&self, path: &Path, requested_perms: Permissions) -> String {
+        let line = self.line_prefix();
+        let options = ancestor_options(path);
+        if options.is_empty() {
+            return format!("{line}   (no ancestor directories available)\r\n");
+        }
+
+        let mut menu = format!(
+            "{line}   Ancestor shortcuts (default permissions: {requested_perms}; @rwx overrides):"
+        );
+        for (shortcut, ancestor) in options {
+            let allow_key = self.menu_key("3", &format!("aa{shortcut}"));
+            let deny_key = self.menu_key("6", &format!("da{shortcut}"));
+            menu.push_str(&format!(
+                "\r\n{line}   {allow_key} allow, {deny_key} deny: {}",
+                safe_path(&ancestor)
+            ));
+        }
+        menu.push_str("\r\n");
+        menu
     }
 
     fn input_prefix(&self) -> String {
@@ -718,6 +838,127 @@ impl PromptView {
             text.to_string()
         }
     }
+}
+
+fn selected_permissions(
+    input: &str,
+    prefixes: &[&str],
+    default: Permissions,
+) -> Result<Permissions, &'static str> {
+    for prefix in prefixes {
+        if input == *prefix {
+            return Ok(default);
+        }
+        if let Some(permission_text) = input
+            .strip_prefix(prefix)
+            .and_then(|suffix| suffix.strip_prefix('@'))
+        {
+            return permission_text
+                .parse()
+                .map_err(|_| "Invalid permissions. Use only r, w, and x after @.");
+        }
+    }
+
+    Err("Invalid selection. Add permissions as @r, @w, @x, or a combination.")
+}
+
+fn ancestor_options(path: &Path) -> Vec<(String, std::path::PathBuf)> {
+    let ancestors: Vec<std::path::PathBuf> = path
+        .ancestors()
+        .skip(1)
+        .filter(|ancestor| !ancestor.as_os_str().is_empty())
+        .map(std::path::Path::to_path_buf)
+        .collect();
+    let labels: Vec<String> = ancestors
+        .iter()
+        .map(|ancestor| {
+            ancestor
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "root".to_string())
+        })
+        .collect();
+
+    let mut used = Vec::new();
+    ancestors
+        .into_iter()
+        .zip(labels.iter())
+        .map(|(ancestor, label)| {
+            let characters: Vec<char> = label
+                .chars()
+                .filter(|character| character.is_alphanumeric())
+                .collect();
+            let mut shortcut = None;
+
+            for length in 1..=characters.len() {
+                let candidate: String = characters[..length].iter().collect();
+                if labels
+                    .iter()
+                    .filter(|other| {
+                        other
+                            .chars()
+                            .filter(|character| character.is_alphanumeric())
+                            .take(length)
+                            .eq(candidate.chars())
+                    })
+                    .count()
+                    == 1
+                    && !used.contains(&candidate)
+                {
+                    shortcut = Some(candidate);
+                    break;
+                }
+            }
+
+            let base = shortcut.unwrap_or_else(|| {
+                characters
+                    .first()
+                    .map(char::to_string)
+                    .unwrap_or_else(|| "a".to_string())
+            });
+            let mut unique = base.clone();
+            let mut suffix = 1;
+            while used.contains(&unique) {
+                unique = format!("{base}{suffix}");
+                suffix += 1;
+            }
+            used.push(unique.clone());
+            (unique, ancestor)
+        })
+        .collect()
+}
+
+fn ancestor_decision(
+    request: &PromptRequest,
+    selection: &str,
+    allow: bool,
+) -> Result<PromptResult, &'static str> {
+    let (shortcut, permission_text) = selection
+        .split_once('@')
+        .map_or((selection, None), |(shortcut, permissions)| {
+            (shortcut, Some(permissions))
+        });
+    let options = ancestor_options(&request.path);
+    let Some((_, ancestor)) = options.iter().find(|(key, _)| key == shortcut) else {
+        return Err("Unknown ancestor shortcut. Use one of the shortcuts shown above.");
+    };
+    let permissions = match permission_text {
+        Some(text) => text
+            .parse::<Permissions>()
+            .map_err(|_| "Invalid permissions. Use only r, w, and x after @.")?,
+        None => request.perms,
+    };
+
+    let decision = if allow {
+        Decision::Allow(Rule::Allow(permissions, ancestor.clone()))
+    } else {
+        Decision::Deny(ancestor.clone(), permissions)
+    };
+
+    Ok(PromptResult {
+        decision,
+        global_decision: None,
+    })
 }
 
 fn generate_prompt_seal() -> Result<String> {
@@ -787,22 +1028,123 @@ impl Tty {
         self.supports_color
     }
 
-    fn read_line(&mut self) -> io::Result<Option<String>> {
-        let mut out = Vec::new();
-        let mut byte = [0u8; 1];
+    fn read_prompt_line(
+        &mut self,
+        input_prefix: &str,
+        selections: &[String],
+        completion_selections: &[String],
+    ) -> io::Result<Option<String>> {
+        let mut input = Vec::new();
+        let mut completion_prefix = None;
+        let mut cycling_selection = false;
+
         loop {
-            let n = self.read(&mut byte)?;
-            if n == 0 {
+            let Some(byte) = self.read_prompt_byte(None)? else {
                 return Ok(None);
-            }
-            out.push(byte[0]);
-            if byte[0] == b'\n' {
-                return Ok(Some(String::from_utf8_lossy(&out).into_owned()));
-            }
-            if out.len() > 1024 {
-                return Ok(Some(String::new()));
+            };
+
+            match byte {
+                b'\r' | b'\n' => {
+                    self.write_all(b"\r\n")?;
+                    return Ok(Some(String::from_utf8_lossy(&input).into_owned()));
+                }
+                C0_HT => {
+                    let changed = if cycling_selection || input.is_empty() {
+                        cycle_prompt_selection(&mut input, selections, true);
+                        cycling_selection = true;
+                        true
+                    } else {
+                        let prefix = completion_prefix.get_or_insert_with(|| input.clone());
+                        complete_prompt_selection(&mut input, completion_selections, prefix, true)
+                    };
+                    if changed {
+                        self.redraw_prompt_line(input_prefix, &input)?;
+                    }
+                }
+                C0_ESC => {
+                    if let Some(selection_direction) = self.read_prompt_escape()? {
+                        completion_prefix = None;
+                        cycling_selection = true;
+                        cycle_prompt_selection(&mut input, selections, selection_direction);
+                        self.redraw_prompt_line(input_prefix, &input)?;
+                    }
+                }
+                CTRL_W => {
+                    completion_prefix = None;
+                    cycling_selection = false;
+                    erase_previous_word(&mut input);
+                    self.redraw_prompt_line(input_prefix, &input)?;
+                }
+                C0_BS | ASCII_DEL => {
+                    completion_prefix = None;
+                    cycling_selection = false;
+                    erase_previous_character(&mut input);
+                    self.redraw_prompt_line(input_prefix, &input)?;
+                }
+                byte if byte < PRINTABLE_ASCII_MIN => {}
+                byte if input.len() < MAX_PROMPT_INPUT_LEN => {
+                    completion_prefix = None;
+                    cycling_selection = false;
+                    input.push(byte);
+                    self.write_all(&[byte])?;
+                }
+                _ => {
+                    completion_prefix = None;
+                    cycling_selection = false;
+                }
             }
         }
+    }
+
+    fn read_prompt_escape(&mut self) -> io::Result<Option<bool>> {
+        let Some(prefix) = self.read_prompt_byte(Some(PROMPT_INPUT_ESCAPE_TIMEOUT_MS))? else {
+            return Ok(None);
+        };
+        let Some(direction) = self.read_prompt_byte(Some(PROMPT_INPUT_ESCAPE_TIMEOUT_MS))? else {
+            return Ok(None);
+        };
+
+        let is_csi = prefix == ESC_CSI;
+        let is_ss3 = prefix == b'O';
+        if !is_csi && !is_ss3 {
+            return Ok(None);
+        }
+
+        match direction {
+            b'A' => Ok(Some(false)),
+            b'B' => Ok(Some(true)),
+            b'Z' if is_csi => Ok(Some(false)),
+            _ => Ok(None),
+        }
+    }
+
+    fn read_prompt_byte(&mut self, timeout_ms: Option<i32>) -> io::Result<Option<u8>> {
+        if let Some(timeout_ms) = timeout_ms {
+            let mut pollfd = libc::pollfd {
+                fd: self.as_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: poll receives a valid pointer to one pollfd.
+            let poll_result = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+            if poll_result < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if poll_result == 0 {
+                return Ok(None);
+            }
+        }
+
+        let mut byte = [0u8; 1];
+        let n = self.read(&mut byte)?;
+        Ok((n != 0).then_some(byte[0]))
+    }
+
+    fn redraw_prompt_line(&mut self, input_prefix: &str, input: &[u8]) -> io::Result<()> {
+        self.write_all(b"\r")?;
+        self.write_all(input_prefix.as_bytes())?;
+        self.write_all(input)?;
+        self.write_all(b"\x1b[K")
     }
 
     fn set_raw(&self) -> Result<()> {
@@ -814,7 +1156,16 @@ impl Tty {
 
     fn set_prompt_mode(&self) -> Result<()> {
         let mut prompt = self.saved_termios;
-        prompt.c_lflag |= libc::ICANON | libc::ECHO;
+        // Prompt input is edited by Cage Box so navigation keys and control
+        // characters can be handled consistently instead of being consumed by
+        // the line discipline.
+        unsafe { libc::cfmakeraw(&mut prompt) };
+        // Keep the terminal's normal interrupt character (typically Ctrl-C),
+        // while disabling the other signal-generating control characters. The
+        // prompt editor ignores those other controls itself.
+        prompt.c_lflag |= libc::ISIG;
+        prompt.c_cc[libc::VQUIT] = libc::_POSIX_VDISABLE;
+        prompt.c_cc[libc::VSUSP] = libc::_POSIX_VDISABLE;
         prompt.c_cc[libc::VMIN] = 1;
         prompt.c_cc[libc::VTIME] = 0;
         self.apply_termios(&prompt)
@@ -854,6 +1205,97 @@ fn terminal_supports_color() -> bool {
 impl Drop for Tty {
     fn drop(&mut self) {
         self.restore();
+    }
+}
+
+fn cycle_prompt_selection(input: &mut Vec<u8>, selections: &[String], forward: bool) {
+    if selections.is_empty() {
+        return;
+    }
+
+    let current = selections
+        .iter()
+        .position(|selection| input.as_slice() == selection.as_bytes());
+    let next = match (current, forward) {
+        (Some(index), true) => (index + 1) % selections.len(),
+        (Some(index), false) => (index + selections.len() - 1) % selections.len(),
+        (None, true) => 0,
+        (None, false) => selections.len() - 1,
+    };
+    input.clear();
+    input.extend_from_slice(selections[next].as_bytes());
+}
+
+fn complete_prompt_selection(
+    input: &mut Vec<u8>,
+    selections: &[String],
+    prefix: &[u8],
+    forward: bool,
+) -> bool {
+    let matching: Vec<usize> = selections
+        .iter()
+        .enumerate()
+        .filter_map(|(index, selection)| selection.as_bytes().starts_with(prefix).then_some(index))
+        .collect();
+    if matching.is_empty() {
+        return false;
+    }
+
+    let current = matching
+        .iter()
+        .position(|&index| input.as_slice() == selections[index].as_bytes());
+    let next = match (current, forward) {
+        (Some(index), true) => (index + 1) % matching.len(),
+        (Some(index), false) => (index + matching.len() - 1) % matching.len(),
+        (None, true) => 0,
+        (None, false) => matching.len() - 1,
+    };
+    input.clear();
+    input.extend_from_slice(selections[matching[next]].as_bytes());
+    true
+}
+
+fn prompt_selections(path: &Path) -> Vec<String> {
+    let mut selections: Vec<String> = [1, 2, 4, 5, 7, 8]
+        .into_iter()
+        .map(|number| number.to_string())
+        .collect();
+    let ancestors = ancestor_options(path);
+    for (shortcut, _) in &ancestors {
+        selections.push(format!("3{shortcut}"));
+    }
+    for (shortcut, _) in ancestors {
+        selections.push(format!("6{shortcut}"));
+    }
+    selections
+}
+
+fn prompt_completion_selections(path: &Path) -> Vec<String> {
+    let mut selections: Vec<String> = ["oa", "a", "aa", "od", "d", "da", "af", "df"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    selections.extend(prompt_selections(path));
+    for (shortcut, _) in ancestor_options(path) {
+        selections.push(format!("aa{shortcut}"));
+        selections.push(format!("da{shortcut}"));
+    }
+    selections
+}
+
+fn erase_previous_word(input: &mut Vec<u8>) {
+    while input.last().is_some_and(|byte| byte.is_ascii_whitespace()) {
+        input.pop();
+    }
+    while input.last().is_some_and(|byte| !byte.is_ascii_whitespace()) {
+        input.pop();
+    }
+}
+
+fn erase_previous_character(input: &mut Vec<u8>) {
+    input.pop();
+    while input.last().is_some_and(|byte| (*byte & 0xc0) == 0x80) {
+        input.pop();
     }
 }
 
