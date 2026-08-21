@@ -1919,11 +1919,6 @@ fn handle_open<C: SeccompContext, Ugid: UidGidRAII>(
         );
         return Err(SyscallError::Errno(Errno::EINVAL));
     }
-    if oflags.contains(nix::fcntl::OFlag::O_TMPFILE) {
-        error!("O_TMPFILE is not implemented");
-        return Err(SyscallError::Errno(Errno::ENOSYS));
-    }
-
     let resolution_flag = if oflags.contains(nix::fcntl::OFlag::O_NOFOLLOW) {
         libc::AT_SYMLINK_NOFOLLOW
     } else {
@@ -1978,7 +1973,10 @@ fn open_existing_path<C: SeccompContext, Ugid: UidGidRAII>(
     let path = path.with_context(|| format!("Failed to resolve path"))?;
 
     let required_permission = if oflags.intersects(
-        nix::fcntl::OFlag::O_RDWR | nix::fcntl::OFlag::O_WRONLY | nix::fcntl::OFlag::O_TRUNC,
+        nix::fcntl::OFlag::O_RDWR
+            | nix::fcntl::OFlag::O_WRONLY
+            | nix::fcntl::OFlag::O_TRUNC
+            | nix::fcntl::OFlag::O_TMPFILE,
     ) {
         Permissions::WRITE
     } else {
@@ -4832,6 +4830,43 @@ mod tests {
             fstat(fd.as_raw_fd()).unwrap().st_rdev,
             fstat(pty_pair.slave.as_raw_fd()).unwrap().st_rdev
         );
+    }
+
+    #[test]
+    fn open_tmpfile_creates_unnamed_file_in_allowed_directory() {
+        let dir = tempdir().unwrap();
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::WRITE);
+        let path_cstr = CString::new(dir.path().as_os_str().as_bytes()).unwrap();
+        let mut req = FakeSeccompReq::new(libc::SYS_open as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg((libc::O_TMPFILE | libc::O_RDWR) as u64)
+            .push_arg(0o600u64);
+
+        let result = handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+        let NotifiedSyscallResult::Fd(fd) = result else {
+            panic!("Expected Fd result, got {result:?}");
+        };
+        let mut file = File::from(fd);
+        file.write_all(b"temporary payload").unwrap();
+
+        assert_eq!(file.metadata().unwrap().nlink(), 0);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn open_tmpfile_requires_write_permission_on_directory() {
+        let dir = tempdir().unwrap();
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::READ);
+        let path_cstr = CString::new(dir.path().as_os_str().as_bytes()).unwrap();
+        let mut req = FakeSeccompReq::new(libc::SYS_open as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg((libc::O_TMPFILE | libc::O_RDWR) as u64)
+            .push_arg(0o600u64);
+
+        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
+            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EPERM),
+            other => panic!("expected EPERM, got {other:?}"),
+        }
     }
 
     #[test]
