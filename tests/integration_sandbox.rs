@@ -696,6 +696,44 @@ fn integration_readlink_returns_symlink_target() {
 }
 
 #[test]
+fn integration_readlink_proc_self_exe_reports_original_path() {
+    run_with_timeout(Duration::from_secs(10), || {
+        let bin = bin_path();
+
+        // The helper is executed from a memfd copy, so `/proc/self/exe` points at
+        // the memfd; the readlink fixup should report the real path instead.
+        let out = Command::new(&bin)
+            .args(&[
+                "--seccomp-all-syscalls",
+                "--allow-path",
+                "%system_bins@rx",
+                "--allow-path",
+                "%system_libs@r",
+                "--allow-path",
+                "/proc@r",
+                "--",
+                "/usr/bin/readlink",
+                "/proc/self/exe",
+            ])
+            .output()
+            .expect("failed to run cage-box");
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "helper failed: {stderr}");
+        assert!(
+            !stdout.contains("memfd"),
+            "/proc/self/exe still reports the memfd: {stdout:?}"
+        );
+        assert_eq!(
+            stdout.trim_end(),
+            "/usr/bin/readlink",
+            "/proc/self/exe was not rewritten to the original path (stderr: {stderr})"
+        );
+    });
+}
+
+#[test]
 fn integration_deny_tempfile_blocks() {
     run_with_timeout(Duration::from_secs(3), || {
         let bin = bin_path();

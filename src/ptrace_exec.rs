@@ -40,6 +40,7 @@ use crate::sys_util::EffectiveUidGid;
 const RESERVED_TARGET_FD_CEILING: i32 = 4095;
 const EXEC_MEMFD_CACHE_LIMIT_BYTES: u64 = 300 * 1024 * 1024;
 const EXEC_MEMFD_CACHE_MAX_ENTRIES: usize = 4096;
+const MEMFD_PATH_CACHE_MAX_ENTRIES: usize = 1024;
 // Linux internal restart pseudo-errno values can appear in ptrace syscall-exit
 // stops, but libc does not expose them as public errno constants.
 const ERESTARTSYS: i64 = 512;
@@ -53,6 +54,9 @@ const ERESTART_RESTARTBLOCK: i64 = 516;
 pub struct ExecRewriteState {
     pending: Arc<Mutex<HashMap<u32, PendingExec>>>,
     memfd_cache: Arc<Mutex<ExecMemfdCache>>,
+    /// Recent memfd identity -> original executable path, so readlink of a
+    /// memfd-backed `/proc/<pid>/exe` can report the real path.
+    memfd_paths: Arc<Mutex<MemfdPathCache>>,
     /// Thread groups whose exec rewrite currently owns a reserved target FD.
     fd_reservations: Arc<Mutex<HashSet<u32>>>,
 }
@@ -72,6 +76,9 @@ impl ExecRewriteState {
                 EXEC_MEMFD_CACHE_LIMIT_BYTES,
                 EXEC_MEMFD_CACHE_MAX_ENTRIES,
             ))),
+            memfd_paths: Arc::new(Mutex::new(MemfdPathCache::new(
+                MEMFD_PATH_CACHE_MAX_ENTRIES,
+            ))),
             fd_reservations: Arc::default(),
         }
     }
@@ -89,8 +96,30 @@ impl ExecRewriteState {
                 cache_limit_bytes,
                 max_entries,
             ))),
+            memfd_paths: Arc::new(Mutex::new(MemfdPathCache::new(
+                MEMFD_PATH_CACHE_MAX_ENTRIES,
+            ))),
             fd_reservations: Arc::default(),
         }
+    }
+
+    /// Remembers that a memfd identified by `(dev, ino)` is a private copy of
+    /// the executable at `path`, so a later readlink of the memfd-backed exe
+    /// link can report `path` instead of the synthetic `/memfd:... (deleted)`.
+    pub fn record_memfd_path(&self, dev: u64, ino: u64, path: PathBuf) {
+        self.memfd_paths
+            .lock()
+            .expect("memfd path cache mutex poisoned")
+            .record(MemfdPathKey { dev, ino }, path);
+    }
+
+    /// Returns the original executable path for a remembered memfd in a LRU manner.
+    /// Also refreshes its access recency.
+    pub fn lookup_memfd_path(&self, dev: u64, ino: u64) -> Option<PathBuf> {
+        self.memfd_paths
+            .lock()
+            .expect("memfd path cache mutex poisoned")
+            .lookup(MemfdPathKey { dev, ino })
     }
 
     /// Looks up the pending rewritten exec for `tid`.
@@ -268,6 +297,49 @@ impl ExecMemfdCache {
             };
             self.total_size = self.total_size.saturating_sub(entry.size());
         }
+    }
+}
+
+/// A memfd's filesystem identity, used to recognise the same injected
+/// executable when its `/proc/<pid>/exe` link is later read back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MemfdPathKey {
+    dev: u64,
+    ino: u64,
+}
+
+/// Bounded LRU mapping a memfd identity to the original executable path it was
+/// copied from. Best-effort: on eviction or inode reuse, readlink simply falls
+/// back to the raw `/memfd:... (deleted)` value.
+struct MemfdPathCache {
+    entries: VecDeque<(MemfdPathKey, PathBuf)>,
+    max_entries: usize,
+}
+
+impl MemfdPathCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            max_entries,
+        }
+    }
+
+    fn record(&mut self, key: MemfdPathKey, path: PathBuf) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            self.entries.remove(pos);
+        }
+        self.entries.push_back((key, path));
+        while self.entries.len() > self.max_entries {
+            self.entries.pop_front();
+        }
+    }
+
+    fn lookup(&mut self, key: MemfdPathKey) -> Option<PathBuf> {
+        let pos = self.entries.iter().position(|(k, _)| *k == key)?;
+        let entry = self.entries.remove(pos).expect("cache index disappeared");
+        let path = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(path)
     }
 }
 
@@ -1430,5 +1502,59 @@ mod tests {
 
     fn read_fd_contents(fd: &OwnedFd) -> Vec<u8> {
         std::fs::read(format!("/proc/self/fd/{}", fd.as_raw_fd())).unwrap()
+    }
+
+    fn key(dev: u64, ino: u64) -> MemfdPathKey {
+        MemfdPathKey { dev, ino }
+    }
+
+    #[test]
+    fn memfd_path_cache_records_and_looks_up_by_identity() {
+        let mut cache = MemfdPathCache::new(4);
+        cache.record(key(1, 10), PathBuf::from("/bin/a"));
+        cache.record(key(1, 11), PathBuf::from("/bin/b"));
+
+        assert_eq!(cache.lookup(key(1, 10)), Some(PathBuf::from("/bin/a")));
+        assert_eq!(cache.lookup(key(1, 11)), Some(PathBuf::from("/bin/b")));
+        // A different device with the same inode number is a distinct entry.
+        assert_eq!(cache.lookup(key(2, 10)), None);
+        assert_eq!(cache.lookup(key(1, 99)), None);
+    }
+
+    #[test]
+    fn memfd_path_cache_record_updates_existing_entry() {
+        let mut cache = MemfdPathCache::new(4);
+        cache.record(key(1, 10), PathBuf::from("/bin/old"));
+        cache.record(key(1, 10), PathBuf::from("/bin/new"));
+
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.lookup(key(1, 10)), Some(PathBuf::from("/bin/new")));
+    }
+
+    #[test]
+    fn memfd_path_cache_evicts_least_recently_used() {
+        let mut cache = MemfdPathCache::new(2);
+        cache.record(key(1, 1), PathBuf::from("/a"));
+        cache.record(key(1, 2), PathBuf::from("/b"));
+        // Touch entry 1 so entry 2 becomes the least recently used.
+        assert_eq!(cache.lookup(key(1, 1)), Some(PathBuf::from("/a")));
+        // Inserting a third entry evicts entry 2, not the freshly used entry 1.
+        cache.record(key(1, 3), PathBuf::from("/c"));
+
+        assert_eq!(cache.lookup(key(1, 2)), None);
+        assert_eq!(cache.lookup(key(1, 1)), Some(PathBuf::from("/a")));
+        assert_eq!(cache.lookup(key(1, 3)), Some(PathBuf::from("/c")));
+    }
+
+    #[test]
+    fn exec_rewrite_state_records_and_looks_up_memfd_path() {
+        let state = ExecRewriteState::new();
+        assert_eq!(state.lookup_memfd_path(7, 42), None);
+
+        state.record_memfd_path(7, 42, PathBuf::from("/usr/bin/real"));
+        assert_eq!(
+            state.lookup_memfd_path(7, 42),
+            Some(PathBuf::from("/usr/bin/real"))
+        );
     }
 }

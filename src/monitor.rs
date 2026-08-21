@@ -1429,6 +1429,7 @@ fn handle_path_syscall_with_exec<C: SeccompContext, Ugid: UidGidRAII>(
             handle_readlink::<_, Ugid>(
                 req,
                 policy,
+                exec_state,
                 libc::AT_FDCWD as u64,
                 pathname_ptr,
                 buf_ptr,
@@ -1440,7 +1441,15 @@ fn handle_path_syscall_with_exec<C: SeccompContext, Ugid: UidGidRAII>(
             let pathname_ptr = req.arg(1);
             let buf_ptr = req.arg(2);
             let bufsiz = req.arg(3) as usize;
-            handle_readlink::<_, Ugid>(req, policy, dirfd, pathname_ptr, buf_ptr, bufsiz)
+            handle_readlink::<_, Ugid>(
+                req,
+                policy,
+                exec_state,
+                dirfd,
+                pathname_ptr,
+                buf_ptr,
+                bufsiz,
+            )
         }
         _ => {
             return Err(SyscallError::Errno(Errno::EPERM));
@@ -1533,6 +1542,7 @@ fn handle_symlink<C: SeccompContext, Ugid: UidGidRAII>(
 fn handle_readlink<C: SeccompContext, Ugid: UidGidRAII>(
     req: C,
     policy: &impl Policy,
+    exec_state: Option<&ExecRewriteState>,
     dirfd: u64,
     pathname_ptr: u64,
     buf_ptr: u64,
@@ -1581,15 +1591,52 @@ fn handle_readlink<C: SeccompContext, Ugid: UidGidRAII>(
             ProcSelfLeaf::Thread => format!("{}/task/{}", req.tgid(), req.pid()).into_bytes(),
         },
         // Regular path
-        _ => readlinkat(Some(path.fd().as_raw_fd()), "")?
-            .as_bytes()
-            .to_vec(),
+        _ => {
+            let raw = readlinkat(Some(path.fd().as_raw_fd()), "")?;
+            // If the leaf is a memfd we injected for an exec (e.g. the target's
+            // own `/proc/<pid>/exe`), report the original executable path so
+            // binaries that inspect their realpath behave normally.
+            match exec_state
+                .and_then(|state| memfd_original_path(state, &path_buf, raw.as_bytes(), &req))
+            {
+                Some(original) => original.as_os_str().as_bytes().to_vec(),
+                None => raw.as_bytes().to_vec(),
+            }
+        }
     };
     let write_len = result_bytes.len().min(bufsiz);
 
     mem.write_bytes(buf_ptr, &result_bytes[..write_len])?;
 
     Ok(NotifiedSyscallResult::Int(write_len as i64))
+}
+
+fn memfd_original_path<C: SeccompContext>(
+    exec_state: &ExecRewriteState,
+    path_buf: &Path,
+    raw: &[u8],
+    req: &C,
+) -> Option<PathBuf> {
+    if !raw.ends_with(b" (deleted)") {
+        return None;
+    }
+    let leaf = path_buf.file_name()?;
+    let parent = path_buf.parent().unwrap_or_else(|| Path::new("/"));
+    let parent_path =
+        FdBackedPath::open_for_target(parent, FdBackedPathFlags::NONE, req.tgid(), req.pid())
+            .ok()?;
+    // Following the leaf (no O_NOFOLLOW) resolves the magic link to the memfd.
+    let target_fd = nix::fcntl::openat(
+        Some(parent_path.fd().as_raw_fd()),
+        Path::new(leaf),
+        OFlag::O_PATH | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    // SAFETY: openat returned a new owned descriptor.
+    let target_fd = unsafe { OwnedFd::from_raw_fd(target_fd) };
+    let stat = fstat(target_fd.as_raw_fd()).ok()?;
+    exec_state.lookup_memfd_path(stat.st_dev, stat.st_ino)
 }
 
 enum ProcSelfLeaf {
@@ -1610,7 +1657,7 @@ fn proc_self_leaf_kind(path: &Path) -> Option<ProcSelfLeaf> {
 /// Returns whether `fd` resides on a `proc` filesystem, used to distinguish the
 /// real `/proc/self` magic link from an unrelated symlink literally named `self`.
 fn fd_on_procfs(fd: BorrowedFd<'_>) -> bool {
-    nix::sys::statfs::fstatfs(&fd)
+    nix::sys::statfs::fstatfs(fd)
         .map(|s| s.filesystem_type() == nix::sys::statfs::PROC_SUPER_MAGIC)
         .unwrap_or(false)
 }
@@ -1681,6 +1728,14 @@ fn handle_execveat<C: SeccompContext, Ugid: UidGidRAII>(
                 // SAFETY: open returns a new file descriptor owned by this process.
                 Ok(unsafe { OwnedFd::from_raw_fd(fd) })
             })?;
+            // Remember this memfd's identity so a later readlink of the target's
+            // memfd-backed `/proc/<pid>/exe` can report the real executable path
+            // rather than `/memfd:cage-box-exec (deleted)`.
+            if let (Ok(original), Ok(memfd_stat)) =
+                (pending.executable.destination(), fstat(fd.as_raw_fd()))
+            {
+                exec_state.record_memfd_path(memfd_stat.st_dev, memfd_stat.st_ino, original);
+            }
             (fd, libc::O_CLOEXEC as u32)
         };
         Ok(NotifiedSyscallResult::FixedFdAndContinue {
