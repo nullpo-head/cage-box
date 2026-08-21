@@ -22,6 +22,7 @@ use nix::sys::stat::Mode;
 use nix::sys::statfs;
 use std::env;
 use std::ffi::{CStr, CString, OsStr};
+use std::fmt;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
@@ -53,6 +54,31 @@ impl FromStr for Permissions {
             }
         }
         Ok(perms)
+    }
+}
+
+impl fmt::Display for Permissions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_empty() {
+            return formatter.write_str("metadata");
+        }
+
+        let mut first = true;
+        for (permission, name) in [
+            (Permissions::READ, "read"),
+            (Permissions::WRITE, "write"),
+            (Permissions::EXECUTE, "execute"),
+        ] {
+            if self.contains(permission) {
+                if !first {
+                    formatter.write_str(", ")?;
+                }
+                formatter.write_str(name)?;
+                first = false;
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -527,6 +553,16 @@ mod tests {
         assert_eq!(Permissions::from_str("r").unwrap(), Permissions::READ);
         assert_eq!(Permissions::from_str("w").unwrap(), Permissions::WRITE);
         assert_eq!(Permissions::from_str("x").unwrap(), Permissions::EXECUTE);
+    }
+
+    #[test]
+    fn test_permission_display() {
+        assert_eq!(Permissions::empty().to_string(), "metadata");
+        assert_eq!(Permissions::READ.to_string(), "read");
+        assert_eq!(
+            (Permissions::READ | Permissions::WRITE | Permissions::EXECUTE).to_string(),
+            "read, write, execute"
+        );
     }
 
     #[test]

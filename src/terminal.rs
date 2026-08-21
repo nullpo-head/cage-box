@@ -675,7 +675,7 @@ impl PromptView {
         format!(
             "{RESET_STYLE}{DISABLE_BRACKETED_PASTE}{SHOW_CURSOR}\r\n\r\
 {top}\r\n\
-{line}Cage Box: access requested for {path} ({path_kind}, {perms:?}).\r\n\
+{line}Cage Box: access requested for {path} ({path_kind}, {perms}).\r\n\
 {line}1. [a]llow this path with requested permissions\r\n\
 {line}2. allow all permissions for this path\r\n\
 {line}3. allow [p]arent directory with requested permissions\r\n\
