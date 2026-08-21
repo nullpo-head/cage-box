@@ -60,9 +60,14 @@ fn main() -> Result<()> {
     // Here goes the regular user-facing CLI.
     let args = Cli::parse();
 
-    env_logger::Builder::new()
-        .filter_level(args.verbosity.log_level_filter())
-        .init();
+    let mut logger = env_logger::Builder::new();
+    logger.filter_level(args.verbosity.log_level_filter());
+    if args.interactive {
+        // The terminal proxy puts the controlling terminal in raw mode, which
+        // disables the usual NL-to-CRLF output translation.
+        logger.format_suffix("\r\n");
+    }
+    logger.init();
 
     let resolver = SystemResolver;
     let mut ruleset = RuleSet::default();

@@ -443,6 +443,41 @@ fn integration_interactive_prompt_allows_access_under_pty() {
 }
 
 #[test]
+fn integration_interactive_logs_use_crlf_in_raw_mode() {
+    run_with_timeout(Duration::from_secs(5), || {
+        let bin = bin_path();
+        let mut command = Command::new(&bin);
+        command.args([
+            "--interactive",
+            "--verbose",
+            "--allow-path",
+            "%system_bins@rx",
+            "--allow-path",
+            "%system_libs@r",
+            "--",
+            "/bin/true",
+        ]);
+
+        let (status, transcript, _) =
+            run_interactive_until_target_prompt(command, "no-such-prompt", b"a\n");
+        assert!(status.success(), "interactive command failed: {transcript}");
+
+        let marker = "interactive child status:";
+        let marker_offset = transcript
+            .find(marker)
+            .unwrap_or_else(|| panic!("child-status log missing: {transcript}"));
+        let log_tail = &transcript[marker_offset..];
+        let newline_offset = log_tail
+            .find('\n')
+            .unwrap_or_else(|| panic!("child-status log is not terminated: {transcript}"));
+        assert!(
+            log_tail[..newline_offset].ends_with('\r'),
+            "interactive log did not end with CRLF: {transcript:?}"
+        );
+    });
+}
+
+#[test]
 fn integration_interactive_runtime_execve_allows_after_prompt() {
     run_with_timeout(Duration::from_secs(8), || {
         let bin = bin_path();
