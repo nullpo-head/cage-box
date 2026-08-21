@@ -731,7 +731,12 @@ impl PtraceExecSupervisor {
 
     fn fail_exec_preparation(&mut self, pid: Pid, error: anyhow::Error) -> Result<()> {
         debug!("execve rewrite skipped for pid {pid}: {error:#}");
-        self.deny_current_syscall(pid, libc::EPERM)
+        let errno = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<Errno>())
+            .copied()
+            .unwrap_or(Errno::EPERM);
+        self.deny_current_syscall(pid, errno as i32)
             .context("failed to deny execve after rewrite preparation failure")?;
         self.continue_syscall(pid, None)
     }

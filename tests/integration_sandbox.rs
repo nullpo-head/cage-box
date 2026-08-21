@@ -696,6 +696,43 @@ fn integration_readlink_returns_symlink_target() {
 }
 
 #[test]
+fn integration_path_searched_exec_skips_missing_candidate() {
+    run_with_timeout(Duration::from_secs(10), || {
+        let bin = bin_path();
+        let dir = tempdir().expect("create tempdir");
+        let helper = compile_rust_helper(
+            dir.path(),
+            "path_search_exec",
+            include_str!("fixtures/ptrace_exec/path_search_exec.rs"),
+        );
+
+        // A nonexistent first `$PATH` entry: the rewrite must deny it with
+        // ENOENT so glibc's PATH walk continues to /usr/bin, not abort on EPERM.
+        let status = Command::new(&bin)
+            .env("PATH", "/nonexistent-cage-box-dir:/usr/bin:/bin")
+            .args(&[
+                "--seccomp-all-syscalls",
+                "--allow-path",
+                &allow_rx(&helper),
+                "--allow-path",
+                "%system_bins@rx",
+                "--allow-path",
+                "%system_libs@r",
+                "--",
+                helper.to_str().unwrap(),
+            ])
+            .status()
+            .expect("failed to run cage-box");
+
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "PATH-searched exec did not fall through the missing candidate to `true`"
+        );
+    });
+}
+
+#[test]
 fn integration_readlink_proc_self_exe_reports_original_path() {
     run_with_timeout(Duration::from_secs(10), || {
         let bin = bin_path();
