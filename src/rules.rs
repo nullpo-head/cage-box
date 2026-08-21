@@ -234,6 +234,16 @@ impl FdBackedPath {
                             target_path = PathBuf::from(format!("{}", pid));
                         } else if *name == "thread-self" {
                             target_path = PathBuf::from(format!("{}/task/{}", pid, tid));
+                        } else if is_proc_pseudo_path(target_path.as_os_str().as_bytes()) {
+                            let followed_fd = openat(
+                                Some(current_fd.as_raw_fd()),
+                                Path::new(name),
+                                OFlag::O_PATH | OFlag::O_CLOEXEC,
+                                Mode::empty(),
+                            )?;
+                            // SAFETY: followed_fd is a valid file descriptor newly opened by nix::fcntl::openat.
+                            current_fd = unsafe { OwnedFd::from_raw_fd(followed_fd) };
+                            continue;
                         }
                     }
 
@@ -256,7 +266,17 @@ impl FdBackedPath {
         }
         Ok(current_fd)
     }
+}
 
+fn is_proc_pseudo_path(bytes: &[u8]) -> bool {
+    bytes.ends_with(b" (deleted)")
+        || bytes.starts_with(b"pipe:[")
+        || bytes.starts_with(b"socket:[")
+        || bytes.starts_with(b"anon_inode:")
+        || (!bytes.starts_with(b"/") && bytes.contains(&b':'))
+}
+
+impl FdBackedPath {
     /// Returns a parent directory's path and the filename component.
     pub fn parent(&self) -> Result<(Self, CString)> {
         let actual_path = std::fs::read_link(&self.path()).with_context(|| {
@@ -1073,4 +1093,176 @@ mod tests {
         assert!(res.is_err());
         assert_eq!(res.unwrap_err(), nix::Error::ELOOP);
     }
+
+    #[test]
+    fn test_fdbackedpath_resolves_proc_self_fd_unlinked_file() {
+        let pid = nix::unistd::getpid().as_raw() as u32;
+        let tid = nix::unistd::gettid().as_raw() as u32;
+
+        let tmp = TempDir::new().unwrap();
+        let file_path = tmp.path().join("deleted_proc_self_target");
+        fs::write(&file_path, b"test payload").unwrap();
+
+        let raw_fd = open(
+            &file_path,
+            OFlag::O_RDWR | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+        // Unlink the file while descriptor is open
+        fs::remove_file(&file_path).unwrap();
+
+        let proc_fd_path = format!("/proc/self/fd/{}", owned_fd.as_raw_fd());
+        let path = FdBackedPath::open_for_target(
+            Path::new(&proc_fd_path),
+            FdBackedPathFlags::NONE,
+            pid,
+            tid,
+        )
+        .unwrap();
+
+        let stat = nix::sys::stat::fstat(path.fd().as_raw_fd()).unwrap();
+        assert_eq!(stat.st_nlink, 0);
+    }
+
+    #[test]
+    fn test_fdbackedpath_resolves_dev_fd_unlinked_file() {
+        let pid = nix::unistd::getpid().as_raw() as u32;
+        let tid = nix::unistd::gettid().as_raw() as u32;
+
+        let tmp = TempDir::new().unwrap();
+        let file_path = tmp.path().join("deleted_dev_fd_target");
+        fs::write(&file_path, b"test payload").unwrap();
+
+        let raw_fd = open(
+            &file_path,
+            OFlag::O_RDWR | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+        // Unlink the file while descriptor is open
+        fs::remove_file(&file_path).unwrap();
+
+        let dev_fd_path = format!("/dev/fd/{}", owned_fd.as_raw_fd());
+        let path = FdBackedPath::open_for_target(
+            Path::new(&dev_fd_path),
+            FdBackedPathFlags::NONE,
+            pid,
+            tid,
+        )
+        .unwrap();
+
+        let stat = nix::sys::stat::fstat(path.fd().as_raw_fd()).unwrap();
+        assert_eq!(stat.st_nlink, 0);
+    }
+
+    #[test]
+    fn test_fdbackedpath_resolves_proc_self_fd_pipe() {
+        let pid = nix::unistd::getpid().as_raw() as u32;
+        let tid = nix::unistd::gettid().as_raw() as u32;
+
+        let (r, _w) = nix::unistd::pipe().unwrap();
+
+        let proc_fd_path = format!("/proc/self/fd/{}", r.as_raw_fd());
+        let path = FdBackedPath::open_for_target(
+            Path::new(&proc_fd_path),
+            FdBackedPathFlags::NONE,
+            pid,
+            tid,
+        )
+        .unwrap();
+
+        let stat = nix::sys::stat::fstat(path.fd().as_raw_fd()).unwrap();
+        assert!(
+            nix::sys::stat::SFlag::from_bits_truncate(stat.st_mode)
+                .contains(nix::sys::stat::SFlag::S_IFIFO)
+        );
+    }
+
+    #[test]
+    fn test_fdbackedpath_resolves_dev_fd_pipe() {
+        let pid = nix::unistd::getpid().as_raw() as u32;
+        let tid = nix::unistd::gettid().as_raw() as u32;
+
+        let (r, _w) = nix::unistd::pipe().unwrap();
+
+        let dev_fd_path = format!("/dev/fd/{}", r.as_raw_fd());
+        let path = FdBackedPath::open_for_target(
+            Path::new(&dev_fd_path),
+            FdBackedPathFlags::NONE,
+            pid,
+            tid,
+        )
+        .unwrap();
+
+        let stat = nix::sys::stat::fstat(path.fd().as_raw_fd()).unwrap();
+        assert!(
+            nix::sys::stat::SFlag::from_bits_truncate(stat.st_mode)
+                .contains(nix::sys::stat::SFlag::S_IFIFO)
+        );
+    }
+
+    #[test]
+    fn test_fdbackedpath_pseudo_path_as_directory_returns_enotdir() {
+        let pid = nix::unistd::getpid().as_raw() as u32;
+        let tid = nix::unistd::gettid().as_raw() as u32;
+
+        // 1. Pipe descriptor followed by a subpath (/proc/self/fd/<pipe>/foo and /dev/fd/<pipe>/foo)
+        let (r, _w) = nix::unistd::pipe().unwrap();
+
+        let proc_pipe_subpath = format!("/proc/self/fd/{}/foo", r.as_raw_fd());
+        let res1 = FdBackedPath::open_for_target(
+            Path::new(&proc_pipe_subpath),
+            FdBackedPathFlags::NONE,
+            pid,
+            tid,
+        );
+        assert_eq!(res1.unwrap_err(), nix::Error::ENOTDIR);
+
+        let dev_pipe_subpath = format!("/dev/fd/{}/foo", r.as_raw_fd());
+        let res2 = FdBackedPath::open_for_target(
+            Path::new(&dev_pipe_subpath),
+            FdBackedPathFlags::NONE,
+            pid,
+            tid,
+        );
+        assert_eq!(res2.unwrap_err(), nix::Error::ENOTDIR);
+
+        // 2. Deleted regular file descriptor followed by a subpath
+        let tmp = TempDir::new().unwrap();
+        let file_path = tmp.path().join("deleted_file_for_enotdir");
+        fs::write(&file_path, b"test").unwrap();
+
+        let raw_fd = open(
+            &file_path,
+            OFlag::O_RDWR | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        fs::remove_file(&file_path).unwrap();
+
+        let proc_file_subpath = format!("/proc/self/fd/{}/foo", owned_fd.as_raw_fd());
+        let res3 = FdBackedPath::open_for_target(
+            Path::new(&proc_file_subpath),
+            FdBackedPathFlags::NONE,
+            pid,
+            tid,
+        );
+        assert_eq!(res3.unwrap_err(), nix::Error::ENOTDIR);
+
+        let dev_file_subpath = format!("/dev/fd/{}/foo", owned_fd.as_raw_fd());
+        let res4 = FdBackedPath::open_for_target(
+            Path::new(&dev_file_subpath),
+            FdBackedPathFlags::NONE,
+            pid,
+            tid,
+        );
+        assert_eq!(res4.unwrap_err(), nix::Error::ENOTDIR);
+    }
 }
+
