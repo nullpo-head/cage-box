@@ -278,12 +278,7 @@ fn dup_owned(fd: &OwnedFd) -> Result<OwnedFd> {
 }
 
 fn copy_executable_to_memfd(source: &OwnedFd, expected_size: u64) -> Result<OwnedFd> {
-    let name = CString::new("cage-box-exec").expect("static memfd name cannot contain NUL");
-    let memfd = memfd_create(
-        name.as_c_str(),
-        MemFdCreateFlag::MFD_CLOEXEC | MemFdCreateFlag::MFD_ALLOW_SEALING,
-    )
-    .context("failed to create executable memfd")?;
+    let memfd = create_executable_memfd()?;
     let mut buffer = [0u8; 64 * 1024];
     let mut remaining = expected_size;
     while remaining != 0 {
@@ -297,6 +292,28 @@ fn copy_executable_to_memfd(source: &OwnedFd, expected_size: u64) -> Result<Owne
         write_all_fd(&memfd, &buffer[..bytes])?;
         remaining -= bytes as u64;
     }
+    seal_executable_memfd(&memfd)?;
+    Ok(memfd)
+}
+
+/// Creates a sealed executable memfd containing generated trampoline bytes.
+pub(crate) fn executable_memfd_from_bytes(bytes: &[u8]) -> Result<OwnedFd> {
+    let memfd = create_executable_memfd()?;
+    write_all_fd(&memfd, bytes)?;
+    seal_executable_memfd(&memfd)?;
+    Ok(memfd)
+}
+
+fn create_executable_memfd() -> Result<OwnedFd> {
+    let name = CString::new("cage-box-exec").expect("static memfd name cannot contain NUL");
+    memfd_create(
+        name.as_c_str(),
+        MemFdCreateFlag::MFD_CLOEXEC | MemFdCreateFlag::MFD_ALLOW_SEALING,
+    )
+    .context("failed to create executable memfd")
+}
+
+fn seal_executable_memfd(memfd: &OwnedFd) -> Result<()> {
     fcntl(
         memfd.as_raw_fd(),
         FcntlArg::F_ADD_SEALS(
@@ -307,7 +324,7 @@ fn copy_executable_to_memfd(source: &OwnedFd, expected_size: u64) -> Result<Owne
         ),
     )
     .context("failed to seal executable memfd")?;
-    Ok(memfd)
+    Ok(())
 }
 
 fn validate_executable_copy(
@@ -342,15 +359,18 @@ pub struct PendingExec {
     pub reserved_fd: i32,
     /// Executable object to inject into the target.
     pub executable: FdBackedPath,
+    /// Path bytes passed to the original `execve`, preserved for script argv.
+    pub invoked_path: PathBuf,
     notified: AtomicBool,
     suppress_signal: AtomicBool,
 }
 
 impl PendingExec {
-    fn new(reserved_fd: i32, executable: FdBackedPath) -> Self {
+    fn new(reserved_fd: i32, executable: FdBackedPath, invoked_path: PathBuf) -> Self {
         Self {
             reserved_fd,
             executable,
+            invoked_path,
             notified: AtomicBool::new(false),
             suppress_signal: AtomicBool::new(false),
         }
@@ -709,7 +729,7 @@ impl PtraceExecSupervisor {
         }
         self.shared.insert(
             request.caller.as_raw() as u32,
-            PendingExec::new(reserved_fd, executable),
+            PendingExec::new(reserved_fd, executable, request.path),
         );
         self.exec_rewrites.insert(
             tgid,
@@ -925,7 +945,7 @@ fn is_negative_result(rax: u64, errno: i64) -> bool {
     rax == (-errno) as u64
 }
 
-fn open_executable_for_target(pid: Pid, path: PathBuf) -> Result<FdBackedPath> {
+pub(crate) fn open_executable_for_target(pid: Pid, path: PathBuf) -> Result<FdBackedPath> {
     let pid_raw = pid.as_raw() as u32;
     let tgid = crate::seccomp::get_process_tgid(pid_raw)
         .map_err(|e| anyhow!("failed to read tgid for {pid}: {e:?}"))?;

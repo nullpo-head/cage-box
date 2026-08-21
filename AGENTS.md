@@ -121,27 +121,45 @@ Regarding `execveat`, we don't support this relatively rare system call for now.
 
 By implementing this basic flow, `execve` for regular ELF apps.
 
-#### 3.2 [Unimplemented yet] Make scripts work
+#### 3.2 Make scripts work
 
 Some script interpreters such as Node.js check the real path of the given script path, since the parent directory of the executed script path is crucial for their semantics.
 
 To cover these interpreters, we need one more trick; we implement a undocumented helper subcommand, `shebang`, to interpret shebangs in the user space. We will use this `shebang` subcommand as a trampoline shebang interpreter to bypass Landlock restriction discussed later.
 
-0. First, in the interactive mode, we will add the path to Cage Box itself (current binary) to the Landlock rule, with %system_libs. Although %system_libs might not contain all necessary libraries for Cage Box, but it's ok for now as a compromise.
+0. In modes that trace exec (`--interactive` and `--seccomp-all-syscalls`),
+   Cage Box adds its current executable with read and execute permissions and
+   `%system_libs` with read permission to the effective rules. Although
+   `%system_libs` might not contain every library needed by Cage Box, this is
+   an accepted compromise.
 
-1. When Cage Box handling `execve`, it reads the first `BINPRM_BUF_SIZE` bytes (defined as 256 bytes), and checks if the first two bytes are `#!`. If they aren't, we can just skip the further steps. Just the steps already described in 3.2 works.
+1. After the normal execute permission checks, Cage Box reads the first
+   `BINPRM_BUF_SIZE` bytes (defined as 256 bytes) and checks whether the first
+   two bytes are `#!`. Non-scripts continue through the ELF flow in 3.1.
 
-2. Before further proceeding, we check that the nest of the target shebang isn't too deep. We recursively follow the shebang up to `BINPRM_MAX_RECURSION` (defined as 4) times. If we cannot reach to a non-shebang path, `execve` should fail with ELOOP.
+2. Before proceeding, the notification monitor follows the interpreter chain
+   up to `BINPRM_MAX_RECURSION` (defined as 4) script expansions. Intermediate
+   interpreters require read and execute permission. If the chain does not
+   reach a non-script executable, `execve` fails with `ELOOP`.
 
 3. Next, Cage Box does `execve` following the steps of 3.1, but it executes the following unnamed script instead of the real target binary:
 
    ```
    #!/path/to/cage-box shebang
    /path/to/the/original/shebang original_shebang_parameters
+   <private length-prefixed original-path metadata>
    ```
 
-   The first line is a shebang to the binary of Cage Box with `shebang` argument.
-   The second line is a copy of the original script's first line with the shebang prefix stripped.
+   The first line is a shebang to the Cage Box binary with the `shebang`
+   argument. The second line is a normalized copy of the original shebang with
+   the `#!` prefix stripped. The private trailer preserves the exact original
+   pathname bytes because Linux replaces the caller's `argv[0]` with
+   `/dev/fd/N` when executing the unnamed script.
+
+   The trampoline FD is injected without `O_CLOEXEC`; Linux otherwise rejects
+   an `execveat(AT_EMPTY_PATH)` script with `ENOENT`. The hidden helper closes
+   it after reading the payload. If exec fails before the helper starts, the FD
+   intentionally remains open in the old target image.
 
 3. This setup makes Cage Box executed as a trampoline binary to execute scripts under the Landlock restriction with no file access.
    Executing shebang scripts will fail unless the Landlock allows read to interpreters.
@@ -152,7 +170,7 @@ To cover these interpreters, we need one more trick; we implement a undocumented
       - If the shebang has non-whitespace characters following whitespaces after the path to the interpreter, the whole non-whitespace characters will be parsed as a single argument to the interpreter
 
 4. We repeat this shebang expansion logic recursively up to `BINPRM_MAX_RECURSION` (defined as 4) times.
-   If we cannot reach to a non-shebang path, `shebang` subcommand fails with -126.
+   If we cannot reach a non-shebang path, the `shebang` subcommand exits with status 126.
    This should be a rare case since we already checked the depth of the shebang loop in step 2.
    Strictly speaking, this behavior doesn't perfectly simulate the semantics of execve, but since it's an edge case, we compromise here.
 

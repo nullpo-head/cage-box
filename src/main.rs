@@ -21,6 +21,7 @@ use nix::{
     unistd,
 };
 use std::{
+    ffi::OsStr,
     os::unix::process::CommandExt,
     process::{Command, exit},
 };
@@ -33,6 +34,7 @@ mod ptrace_exec;
 mod rule_language;
 mod rules;
 mod seccomp;
+mod shebang;
 mod sys_util;
 mod terminal;
 
@@ -41,11 +43,21 @@ use crate::interactive::InteractivePolicy;
 use crate::monitor::{setup_seccomp_filter, start_monitoring};
 use crate::ptrace_exec::{ExecRewriteState, start_ptrace_monitor};
 use crate::rule_language::{FileRuleExporter, load_rule_file, save_rule_file};
-use crate::rules::{Rule, RuleSet, SystemResolver};
+use crate::rules::{Permissions, Rule, RuleSet, SystemResolver};
 use crate::sys_util::create_unix_socketpair;
 use crate::terminal::TerminalPromptRuntime;
 
 fn main() -> Result<()> {
+    // This is a special path to build a trampoline script for shebang execution in the interactive
+    // mode. Not a user-facing interface.
+    let mut raw_args = std::env::args_os();
+    raw_args.next();
+    if raw_args.next().as_deref() == Some(OsStr::new("shebang")) {
+        env_logger::Builder::new().init();
+        return shebang::run_helper(raw_args.collect());
+    }
+
+    // Here goes the regular user-facing CLI.
     let args = Cli::parse();
 
     env_logger::Builder::new()
@@ -64,6 +76,21 @@ fn main() -> Result<()> {
     for allowed_path in args.allow {
         let rules_vec = Rule::allow_from_path(allowed_path.perms, &allowed_path.path, &resolver)?;
         ruleset.rules.extend(rules_vec);
+    }
+    let trace_exec = args.interactive || args.seccomp_all_syscalls;
+    if trace_exec {
+        let helper_path = std::env::current_exe()
+            .with_context(|| "Failed to resolve the Cage Box executable path")?;
+        shebang::validate_helper_path(&helper_path)?;
+        ruleset.rules.push(Rule::Allow(
+            Permissions::READ | Permissions::EXECUTE,
+            helper_path,
+        ));
+        ruleset.rules.extend(Rule::allow_from_path(
+            Permissions::READ,
+            "%system_libs",
+            &resolver,
+        )?);
     }
     debug!("Ruleset: {:?}", ruleset);
 
@@ -84,7 +111,6 @@ fn main() -> Result<()> {
     } else {
         None
     };
-    let trace_exec = args.interactive || args.seccomp_all_syscalls;
     let exec_state = trace_exec.then(ExecRewriteState::new);
 
     // SAFETY: We do not have any threads at this point

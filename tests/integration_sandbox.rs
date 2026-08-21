@@ -1094,6 +1094,291 @@ fn integration_seccomp_all_syscalls_multithreaded_execve_succeeds() {
 }
 
 #[test]
+fn integration_seccomp_all_syscalls_executes_relative_shebang_script() {
+    run_with_timeout(Duration::from_secs(10), || {
+        let bin = bin_path();
+        let dir = tempdir().expect("create tempdir");
+        let script = dir.path().join("relative-script");
+        std::fs::write(
+            &script,
+            b"#!/bin/sh\nprintf 'script=%s arg=%s\\n' \"$0\" \"$1\"\n",
+        )
+        .expect("write script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("make script executable");
+        let shell = std::fs::canonicalize("/bin/sh").expect("canonicalize /bin/sh");
+
+        let out = Command::new(&bin)
+            .current_dir(dir.path())
+            .args([
+                "--seccomp-all-syscalls",
+                "--allow-path",
+                &allow_rx(&script),
+                "--allow-path",
+                &allow_rx(&shell),
+                "--",
+                "./relative-script",
+                "value",
+            ])
+            .output()
+            .expect("run relative script under Cage Box");
+
+        assert!(
+            out.status.success(),
+            "script failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "script=./relative-script arg=value\n"
+        );
+    });
+}
+
+#[test]
+fn integration_seccomp_all_syscalls_expands_nested_shebang_arguments() {
+    run_with_timeout(Duration::from_secs(10), || {
+        let bin = bin_path();
+        let dir = tempdir().expect("create tempdir");
+        let outer = dir.path().join("outer");
+        let inner = dir.path().join("inner");
+        std::fs::write(&outer, format!("#!{} outer-arg\n", inner.display()))
+            .expect("write outer script");
+        std::fs::write(
+            &inner,
+            b"#!/bin/sh\nprintf '%s|%s|%s|%s\\n' \"$0\" \"$1\" \"$2\" \"$3\"\n",
+        )
+        .expect("write inner script");
+        for script in [&outer, &inner] {
+            std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755))
+                .expect("make nested script executable");
+        }
+        let shell = std::fs::canonicalize("/bin/sh").expect("canonicalize /bin/sh");
+
+        let out = Command::new(&bin)
+            .args([
+                "--seccomp-all-syscalls",
+                "--allow-path",
+                &allow_rx(dir.path()),
+                "--allow-path",
+                &allow_rx(&shell),
+                "--",
+                outer.to_str().unwrap(),
+                "tail",
+            ])
+            .output()
+            .expect("run nested script under Cage Box");
+
+        assert!(
+            out.status.success(),
+            "nested script failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!(
+                "{}|outer-arg|{}|{}\n",
+                inner.display(),
+                outer.display(),
+                "tail"
+            )
+        );
+    });
+}
+
+#[test]
+fn integration_seccomp_all_syscalls_does_not_shell_fallback_for_plain_text_interpreter() {
+    run_with_timeout(Duration::from_secs(10), || {
+        let bin = bin_path();
+        let dir = tempdir().expect("create tempdir");
+        let script = dir.path().join("script");
+        let interpreter = dir.path().join("plain-text-interpreter");
+        std::fs::write(&script, format!("#!{}\n", interpreter.display())).expect("write script");
+        std::fs::write(&interpreter, b"exit 0\n").expect("write plain text interpreter");
+        for path in [&script, &interpreter] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+                .expect("make file executable");
+        }
+
+        let out = Command::new(&bin)
+            .args([
+                "--seccomp-all-syscalls",
+                "--allow-path",
+                &allow_rx(dir.path()),
+                "--",
+                script.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run script with plain text interpreter under Cage Box");
+
+        assert!(
+            !out.status.success(),
+            "plain text interpreter unexpectedly ran through a shell fallback"
+        );
+    });
+}
+
+#[test]
+fn integration_seccomp_all_syscalls_combines_interpreter_permissions_across_rules() {
+    run_with_timeout(Duration::from_secs(10), || {
+        let bin = bin_path();
+        let dir = tempdir().expect("create tempdir");
+        let script = dir.path().join("script");
+        std::fs::write(&script, b"#!/bin/sh\nexit 0\n").expect("write script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("make script executable");
+        let shell = std::fs::canonicalize("/bin/sh").expect("canonicalize /bin/sh");
+
+        let out = Command::new(&bin)
+            .args([
+                "--seccomp-all-syscalls",
+                "--allow-path",
+                &allow_rx(&script),
+                "--allow-path",
+                &allow_r(shell.parent().expect("shell parent")),
+                "--allow-path",
+                &allow_x(&shell),
+                "--",
+                script.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run script with split interpreter permissions under Cage Box");
+
+        assert!(
+            out.status.success(),
+            "split interpreter permissions were rejected: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    });
+}
+
+#[test]
+fn integration_seccomp_all_syscalls_enforces_shebang_recursion_limit() {
+    run_with_timeout(Duration::from_secs(10), || {
+        let bin = bin_path();
+        let dir = tempdir().expect("create tempdir");
+        let shell = std::fs::canonicalize("/bin/sh").expect("canonicalize /bin/sh");
+
+        let make_chain = |name: &str, script_count: usize| {
+            let scripts = (0..script_count)
+                .map(|index| dir.path().join(format!("{name}-{index}")))
+                .collect::<Vec<_>>();
+            for (index, script) in scripts.iter().enumerate() {
+                let contents = if let Some(next) = scripts.get(index + 1) {
+                    format!("#!{}\n", next.display())
+                } else {
+                    "#!/bin/sh\nexit 0\n".to_string()
+                };
+                std::fs::write(script, contents).expect("write recursion script");
+                std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755))
+                    .expect("make recursion script executable");
+            }
+            scripts[0].clone()
+        };
+
+        let four = make_chain("four", 4);
+        let five = make_chain("five", 5);
+        for (script, should_succeed) in [(four, true), (five, false)] {
+            let out = Command::new(&bin)
+                .args([
+                    "--seccomp-all-syscalls",
+                    "--allow-path",
+                    &allow_rx(dir.path()),
+                    "--allow-path",
+                    &allow_rx(&shell),
+                    "--",
+                    script.to_str().unwrap(),
+                ])
+                .output()
+                .expect("run recursion script under Cage Box");
+            assert_eq!(
+                out.status.success(),
+                should_succeed,
+                "unexpected recursion result: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    });
+}
+
+#[test]
+fn integration_seccomp_all_syscalls_multithreaded_shebang_exec_succeeds() {
+    run_with_timeout(Duration::from_secs(10), || {
+        let bin = bin_path();
+        let dir = tempdir().expect("create tempdir");
+        let helper = compile_rust_helper(
+            dir.path(),
+            "multithread_exec",
+            include_str!("fixtures/ptrace_exec/multithread_exec.rs"),
+        );
+        let script = dir.path().join("thread-script");
+        std::fs::write(&script, b"#!/bin/sh\nexit 0\n").expect("write thread script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("make thread script executable");
+        let shell = std::fs::canonicalize("/bin/sh").expect("canonicalize /bin/sh");
+
+        let out = Command::new(&bin)
+            .args([
+                "--seccomp-all-syscalls",
+                "--allow-path",
+                &allow_rx(&helper),
+                "--allow-path",
+                &allow_rx(&script),
+                "--allow-path",
+                &allow_rx(&shell),
+                "--",
+                helper.to_str().unwrap(),
+                script.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run threaded script exec under Cage Box");
+
+        assert!(
+            out.status.success(),
+            "threaded script exec failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    });
+}
+
+#[test]
+fn integration_interactive_executes_shebang_script() {
+    run_with_timeout(Duration::from_secs(10), || {
+        let bin = bin_path();
+        let dir = tempdir().expect("create tempdir");
+        let script = dir.path().join("interactive-script");
+        std::fs::write(&script, b"#!/bin/sh\nprintf 'interactive-script-ok\\n'\n")
+            .expect("write interactive script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("make interactive script executable");
+        let shell = std::fs::canonicalize("/bin/sh").expect("canonicalize /bin/sh");
+
+        let mut command = Command::new(&bin);
+        command.args([
+            "--interactive",
+            "--allow-path",
+            &allow_rx(&script),
+            "--allow-path",
+            &allow_rx(&shell),
+            "--",
+            script.to_str().unwrap(),
+        ]);
+        let (status, transcript, _) =
+            run_interactive_until_target_prompt(command, "no-such-prompt", b"1\n");
+
+        assert!(status.success(), "interactive script failed: {transcript}");
+        assert!(
+            transcript.contains("interactive-script-ok"),
+            "script output missing: {transcript}"
+        );
+        assert!(
+            !transcript.contains("Organic execveat is not supported"),
+            "rewritten script exec was misclassified: {transcript}"
+        );
+    });
+}
+
+#[test]
 fn integration_seccomp_all_syscalls_multithreaded_execve_denies_without_x() {
     run_with_timeout(Duration::from_secs(10), || {
         let bin = bin_path();

@@ -26,18 +26,23 @@ use nix::unistd::{AccessFlags, Gid, Uid, faccessat, fchownat, truncate};
 use nix::{NixPath, unistd};
 use std::collections::HashSet;
 use std::ffi::CString;
+use std::fs::File;
+use std::io::Read;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::ptrace_exec::ExecRewriteState;
+use crate::ptrace_exec::{
+    ExecRewriteState, executable_memfd_from_bytes, open_executable_for_target,
+};
 use crate::rules::{FdBackedPath, FdBackedPathFlags, Permissions};
 use crate::seccomp::{
     self, PeekError, ProcessMemory, copy_process_bytes, copy_process_path, copy_process_string,
     copy_process_struct, get_process_credentials, get_process_cwd, get_process_fd_path,
     monitor_seccomp_notifications,
 };
+use crate::shebang::{self, BINPRM_BUF_SIZE, BINPRM_MAX_RECURSION, Shebang};
 use crate::sys_util::EffectiveUidGid;
 
 /// Enumeration of syscalls we should monitor, which are not covered by
@@ -1541,28 +1546,45 @@ fn handle_execveat<C: SeccompContext, Ugid: UidGidRAII>(
             return Err(SyscallError::Errno(Errno::EPERM));
         }
 
-        let _ugid_guard = Ugid::set_eid_of(req.pid())?;
-        req.validate()?;
-        faccessat(
-            Some(pending.executable.fd().as_raw_fd()),
-            "",
-            AccessFlags::X_OK,
-            AtFlags::AT_EMPTY_PATH | AtFlags::AT_EACCESS,
-        )?;
-        let fd = exec_state.executable_memfd(&pending.executable, || {
-            let fd = open(
-                pending.executable.path(),
-                OFlag::O_RDONLY | OFlag::O_CLOEXEC,
-                Mode::empty(),
-            )
-            .context("failed to open executable for memfd copy")?;
-            // SAFETY: open returns a new file descriptor owned by this process.
-            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-        })?;
+        let header = {
+            let _ugid_guard = Ugid::set_eid_of(req.pid())?;
+            req.validate()?;
+            faccessat(
+                Some(pending.executable.fd().as_raw_fd()),
+                "",
+                AccessFlags::X_OK,
+                AtFlags::AT_EMPTY_PATH | AtFlags::AT_EACCESS,
+            )?;
+            read_executable_header(&pending.executable)?
+        };
+        let parsed = shebang::parse(&header)?;
+        let (fd, injected_flags) = if let Some(first_shebang) = parsed {
+            validate_shebang_chain::<_, Ugid>(&req, policy, first_shebang.clone())?;
+            let helper_path =
+                std::env::current_exe().context("failed to resolve Cage Box helper executable")?;
+            let trampoline =
+                shebang::build_trampoline(&helper_path, &pending.invoked_path, &first_shebang)?;
+            let fd = executable_memfd_from_bytes(&trampoline)?;
+            (fd, 0)
+        } else {
+            let fd = exec_state.executable_memfd(&pending.executable, || {
+                let _ugid_guard =
+                    Ugid::set_eid_of(req.pid()).map_err(|error| anyhow::Error::new(error))?;
+                let fd = open(
+                    pending.executable.path(),
+                    OFlag::O_RDONLY | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                )
+                .context("failed to open executable for memfd copy")?;
+                // SAFETY: open returns a new file descriptor owned by this process.
+                Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+            })?;
+            (fd, libc::O_CLOEXEC as u32)
+        };
         Ok(NotifiedSyscallResult::FixedFdAndContinue {
             fd,
             target_fd: pending.reserved_fd,
-            flags: libc::O_CLOEXEC as u32,
+            flags: injected_flags,
         })
     }) else {
         warn!(
@@ -1572,6 +1594,64 @@ fn handle_execveat<C: SeccompContext, Ugid: UidGidRAII>(
     };
 
     result
+}
+
+fn validate_shebang_chain<C: SeccompContext, Ugid: UidGidRAII>(
+    req: &C,
+    policy: &impl Policy,
+    first: Shebang,
+) -> SysResult<()> {
+    let mut current = PathBuf::from(first.interpreter);
+    let mut expansions = 1;
+    loop {
+        let executable =
+            open_executable_for_target(unistd::Pid::from_raw(req.pid() as i32), current.clone())?;
+        let stat = fstat(executable.fd().as_raw_fd())?;
+        if !is_executable_file_mode(stat.st_mode) {
+            return Err(SyscallError::Errno(Errno::EACCES));
+        }
+        if !policy.allows_path(&executable, Permissions::READ)
+            || !policy.allows_path(&executable, Permissions::EXECUTE)
+        {
+            return Err(SyscallError::Errno(Errno::EPERM));
+        }
+
+        let header = {
+            let _ugid_guard = Ugid::set_eid_of(req.pid())?;
+            req.validate()?;
+            faccessat(
+                Some(executable.fd().as_raw_fd()),
+                "",
+                AccessFlags::X_OK,
+                AtFlags::AT_EMPTY_PATH | AtFlags::AT_EACCESS,
+            )?;
+            read_executable_header(&executable)?
+        };
+        let Some(next) = shebang::parse(&header)? else {
+            return Ok(());
+        };
+        if expansions == BINPRM_MAX_RECURSION {
+            return Err(SyscallError::Errno(Errno::ELOOP));
+        }
+        expansions += 1;
+        current = PathBuf::from(next.interpreter);
+    }
+}
+
+fn read_executable_header(executable: &FdBackedPath) -> SysResult<Vec<u8>> {
+    let fd = open(
+        executable.path(),
+        OFlag::O_RDONLY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?;
+    // SAFETY: open returned a fresh descriptor owned by this process.
+    let mut file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    let mut header = Vec::with_capacity(BINPRM_BUF_SIZE);
+    file.by_ref()
+        .take(BINPRM_BUF_SIZE as u64)
+        .read_to_end(&mut header)
+        .context("failed to read executable header")?;
+    Ok(header)
 }
 
 fn is_executable_file_mode(mode: libc::mode_t) -> bool {
