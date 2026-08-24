@@ -1973,11 +1973,10 @@ fn open_existing_path<C: SeccompContext, Ugid: UidGidRAII>(
     let path = path.with_context(|| format!("Failed to resolve path"))?;
 
     let required_permission = if oflags.intersects(
-        nix::fcntl::OFlag::O_RDWR
-            | nix::fcntl::OFlag::O_WRONLY
-            | nix::fcntl::OFlag::O_TRUNC
-            | nix::fcntl::OFlag::O_TMPFILE,
-    ) {
+        nix::fcntl::OFlag::O_RDWR | nix::fcntl::OFlag::O_WRONLY | nix::fcntl::OFlag::O_TRUNC,
+    ) || oflags.contains(nix::fcntl::OFlag::O_TMPFILE)
+    // O_TMPFILE is a compound bits including O_DIRECTORY
+    {
         Permissions::WRITE
     } else {
         Permissions::READ
@@ -4850,6 +4849,24 @@ mod tests {
             fstat(fd.as_raw_fd()).unwrap().st_rdev,
             fstat(pty_pair.slave.as_raw_fd()).unwrap().st_rdev
         );
+    }
+
+    #[test]
+    fn open_directory_requires_only_read_permission() {
+        let dir = tempdir().unwrap();
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::READ);
+        let path_cstr = CString::new(dir.path().as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_open as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg((libc::O_RDONLY | libc::O_DIRECTORY) as u64)
+            .push_arg(0u64);
+
+        let result = handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+        let NotifiedSyscallResult::Fd(fd) = result else {
+            panic!("Expected Fd result, got {result:?}");
+        };
+        assert!(File::from(fd).metadata().unwrap().is_dir());
     }
 
     #[test]
