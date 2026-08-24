@@ -1162,16 +1162,18 @@ fn handle_path_syscall_with_exec<C: SeccompContext, Ugid: UidGidRAII>(
             let pathname = req.arg(1);
             let mode = req.arg(2) as c_int;
             let flags = req.arg(3);
-            if contains_all_bits(flags, libc::AT_EACCESS as u64) {
-                return Err(SyscallError::Errno(Errno::EOPNOTSUPP));
-            }
-            let path = resolve_path_at_with_flags(&req, dirfd, pathname, flags)?;
+            let use_effective_ids = contains_all_bits(flags, libc::AT_EACCESS as u64);
+            let resolve_flags = flags & !(libc::AT_EACCESS as u64);
+            let path = resolve_path_at_with_flags(&req, dirfd, pathname, resolve_flags)?;
             if !policy.allows_path(&path, Permissions::empty()) {
                 return Err(SyscallError::Errno(Errno::EPERM));
             }
 
-            // access checks are done against the real uid/gid
-            let _ugid_guard = Ugid::set_rid_of(req.pid())?;
+            let _ugid_guard = if use_effective_ids {
+                Ugid::set_eid_of(req.pid())?
+            } else {
+                Ugid::set_rid_of(req.pid())?
+            };
             req.validate()?;
 
             let access_mode =
@@ -3875,6 +3877,8 @@ mod tests {
 
     #[test]
     fn faccessat2_invalid_flags_returns_eopnotsupp() {
+        const INVALID_FLAG: u64 = 1;
+
         let dir = tempdir().unwrap();
         let file_path = dir.path().join("file");
         File::create(&file_path).unwrap();
@@ -3887,7 +3891,7 @@ mod tests {
         req.push_arg(dirfd)
             .push_arg(rel_cstr.as_ptr())
             .push_arg(libc::F_OK as u64)
-            .push_arg(libc::AT_REMOVEDIR as u64);
+            .push_arg(INVALID_FLAG);
 
         match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EOPNOTSUPP),
@@ -3915,7 +3919,7 @@ mod tests {
     }
 
     #[test]
-    fn faccessat2_eaccess_flag_returns_eopnotsupp() {
+    fn faccessat2_eaccess_uses_effective_ids() {
         let dir = tempdir().unwrap();
         let file_path = dir.path().join("file");
         File::create(&file_path).unwrap();
@@ -3930,10 +3934,7 @@ mod tests {
             .push_arg(libc::F_OK as u64)
             .push_arg(libc::AT_EACCESS as u64);
 
-        match handle_path_syscall::<_, UgidNoOp>(&req, &ruleset) {
-            Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::EOPNOTSUPP),
-            other => panic!("expected EOPNOTSUPP, got {:?}", other),
-        }
+        expect_eid_guard(&req, &ruleset);
     }
 
     #[test]
