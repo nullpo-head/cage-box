@@ -14,10 +14,11 @@
  * limitations under the License.
  **/
 use anyhow::{Context, Result, anyhow};
+use libseccomp::error::{SeccompErrno, SeccompError};
 use libseccomp::{
     ScmpAction, ScmpFilterContext, ScmpNotifReq, ScmpNotifResp, ScmpNotifRespFlags, ScmpSyscall,
 };
-use log::{debug, warn};
+use log::{debug, trace, warn};
 use nix::errno::Errno;
 use nix::ioctl_write_ptr;
 use nix::sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags};
@@ -364,6 +365,18 @@ pub fn monitor_seccomp_notifications<F>(notif_fd: BorrowedFd, handler: F) -> Res
 where
     F: Fn(ScmpNotifReq),
 {
+    monitor_seccomp_notifications_with_receiver(notif_fd, handler, ScmpNotifReq::receive)
+}
+
+fn monitor_seccomp_notifications_with_receiver<F, R>(
+    notif_fd: BorrowedFd,
+    handler: F,
+    mut receive: R,
+) -> Result<()>
+where
+    F: Fn(ScmpNotifReq),
+    R: FnMut(RawFd) -> std::result::Result<ScmpNotifReq, SeccompError>,
+{
     let epoll =
         Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC).context("failed to create epoll instance")?;
 
@@ -390,9 +403,16 @@ where
                         return Ok(());
                     }
                     if revents.contains(EpollFlags::EPOLLIN) {
-                        match ScmpNotifReq::receive(notif_fd.as_raw_fd()) {
+                        match receive(notif_fd.as_raw_fd()) {
                             Ok(req) => {
                                 handler(req);
+                            }
+                            Err(e) if e.errno() == Some(SeccompErrno::ECANCELED) => {
+                                // A notified task can die after epoll reports EPOLLIN but
+                                // before NOTIF_RECV dequeues its request. The kernel returns
+                                // ENOENT for this race, which libseccomp maps to ECANCELED.
+                                // The listener remains usable, so wait for the next request.
+                                trace!("[monitor] notification was canceled before receive");
                             }
                             Err(e) => {
                                 warn!("[monitor] receive error after epoll_wait: {:?}", e);
@@ -725,6 +745,15 @@ mod tests {
 
     #[test]
     fn test_chmod_is_denied() {
+        assert_chmod_is_denied(false);
+    }
+
+    #[test]
+    fn monitor_retries_canceled_receive() {
+        assert_chmod_is_denied(true);
+    }
+
+    fn assert_chmod_is_denied(inject_canceled_receive: bool) {
         let _ = env_logger::builder().is_test(true).try_init();
         let temp_file = NamedTempFile::new().unwrap();
         let (sender, receiver) = create_unix_socketpair().unwrap();
@@ -744,20 +773,34 @@ mod tests {
                 // Monitor for notifications
                 let monitor_thread = std::thread::spawn(move || {
                     debug!("[monitor] Starting monitor thread");
-                    let res = monitor_seccomp_notifications(notif_fd.as_fd(), |req| {
-                        if req
-                            .data
-                            .syscall
-                            .get_name()
-                            .expect("Failed to get syscall name")
-                            != "chmod"
-                        {
-                            panic!("[monitor] Unexpected syscall: {}", req.data.syscall);
-                        }
-                        let resp = ScmpNotifResp::new(req.id, 0, (-libc::EPERM).into(), 0);
-                        resp.respond(notif_fd.as_raw_fd())
-                            .expect("Failed to respond to chmod");
-                    });
+                    let mut inject_canceled_receive = inject_canceled_receive;
+                    let res = monitor_seccomp_notifications_with_receiver(
+                        notif_fd.as_fd(),
+                        |req| {
+                            if req
+                                .data
+                                .syscall
+                                .get_name()
+                                .expect("Failed to get syscall name")
+                                != "chmod"
+                            {
+                                panic!("[monitor] Unexpected syscall: {}", req.data.syscall);
+                            }
+                            let resp = ScmpNotifResp::new(req.id, 0, (-libc::EPERM).into(), 0);
+                            resp.respond(notif_fd.as_raw_fd())
+                                .expect("Failed to respond to chmod");
+                        },
+                        |fd| {
+                            if std::mem::take(&mut inject_canceled_receive) {
+                                // Libseccomp maps failures from NOTIF_RECV to ECANCELED.
+                                // An invalid FD deterministically produces that error so the
+                                // test can exercise the same branch as a canceled request.
+                                ScmpNotifReq::receive(-1)
+                            } else {
+                                ScmpNotifReq::receive(fd)
+                            }
+                        },
+                    );
                     debug!("[monitor] Monitor thread finished: {:?}", res);
                     tx.send(res).unwrap();
                 });
