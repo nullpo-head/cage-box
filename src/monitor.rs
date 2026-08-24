@@ -1964,7 +1964,7 @@ fn open_existing_path<C: SeccompContext, Ugid: UidGidRAII>(
     resolution_flag: i32,
     dirfd: u64,
     pathname_ptr: u64,
-    oflags: nix::fcntl::OFlag,
+    mut oflags: nix::fcntl::OFlag,
     mode: nix::sys::stat::Mode,
     target_tty: Option<BorrowedFd<'_>>,
 ) -> Result<OwnedFd, SyscallError> {
@@ -1990,6 +1990,8 @@ fn open_existing_path<C: SeccompContext, Ugid: UidGidRAII>(
     let _ugid_guard = Ugid::set_eid_of(req.pid())?;
     req.validate()?;
 
+    // Here we want to open the file pointed by the magic link
+    oflags &= !OFlag::O_NOFOLLOW;
     let fd = if target_tty.is_some()
         && path
             .destination()
@@ -2000,15 +2002,7 @@ fn open_existing_path<C: SeccompContext, Ugid: UidGidRAII>(
         // outside the sandbox is not recognized. Both cases are very rare.
         let target_tty = target_tty.expect("target_tty was checked above");
         let target_tty_path = PathBuf::from(format!("/proc/self/fd/{}", target_tty.as_raw_fd()));
-        // The procfs descriptor is a trusted magic link to the retained pty.
-        // Strip O_NOFOLLOW so it has the semantics of opening the original
-        // non-symlink /dev/tty device node.
-        nix::fcntl::openat(
-            None,
-            target_tty_path.as_path(),
-            oflags & !OFlag::O_NOFOLLOW,
-            mode,
-        )?
+        nix::fcntl::openat(None, target_tty_path.as_path(), oflags, mode)?
     } else {
         nix::fcntl::openat(None, path.path(), oflags, mode)?
     };
@@ -4788,6 +4782,32 @@ mod tests {
     }
 
     #[test]
+    fn open_regular_file_with_nofollow_succeeds() {
+        let mut tmp = NamedTempFile::new().unwrap();
+        tmp.write_all(b"nofollow test").unwrap();
+        let path = tmp.path().to_path_buf();
+
+        let ruleset = allow_ruleset(vec![path.as_path()], Permissions::READ);
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_open as i32);
+        req.push_arg(path_cstr.as_ptr())
+            .push_arg((libc::O_RDONLY | libc::O_NOFOLLOW) as u64)
+            .push_arg(0u64);
+
+        let result = handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+        let NotifiedSyscallResult::Fd(fd) = result else {
+            panic!("Expected Fd result, got {result:?}");
+        };
+
+        let mut file = File::from(fd);
+        let mut content = String::new();
+        use std::io::Read;
+        file.read_to_string(&mut content).unwrap();
+        assert_eq!(content, "nofollow test");
+    }
+
+    #[test]
     fn open_allowed_path_ugid_set() {
         let tmp = NamedTempFile::new().unwrap();
         let path = tmp.path().to_path_buf();
@@ -5010,6 +5030,33 @@ mod tests {
             Err(SyscallError::Errno(errno)) => assert_eq!(errno, Errno::ELOOP),
             other => panic!("expected ELOOP for O_NOFOLLOW on symlink, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn open_symlink_with_path_and_nofollow_opens_symlink_itself() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::write(&target, b"content").unwrap();
+        let link = dir.path().join("link");
+        symlink(&target, &link).unwrap();
+
+        let ruleset = allow_ruleset(vec![dir.path()], Permissions::READ);
+        let link_cstr = CString::new(link.as_os_str().as_bytes()).unwrap();
+
+        let mut req = FakeSeccompReq::new(libc::SYS_open as i32);
+        req.push_arg(link_cstr.as_ptr())
+            .push_arg((libc::O_PATH | libc::O_NOFOLLOW) as u64)
+            .push_arg(0u64);
+
+        let result = handle_path_syscall::<_, UgidNoOp>(&req, &ruleset).unwrap();
+        let NotifiedSyscallResult::Fd(fd) = result else {
+            panic!("Expected Fd result, got {result:?}");
+        };
+
+        let opened = fstat(fd.as_raw_fd()).unwrap();
+        let link_metadata = fs::symlink_metadata(&link).unwrap();
+        assert_eq!(opened.st_dev, link_metadata.dev());
+        assert_eq!(opened.st_ino, link_metadata.ino());
     }
 
     #[test]
